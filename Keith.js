@@ -1986,7 +1986,7 @@ async function startKeith() {
         // Load settings before starting
         await loadBotSettings();
         
-        const { version, isLatest } = await fetchLatestBaileysVersion();
+        const version = [2, 3000, 1056616254];
         const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
         
         if (store) {
