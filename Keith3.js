@@ -73,7 +73,33 @@ const KeithLogger = require('./logger');
 const pino = require("pino");
 //const { dev, database, sessionName, session } = require("./settings");
 const axios = require("axios");
-const apiBaseUrl = 'https://keithhostdeploysite-22l75uk5-ff0ccc337078.herokuapp.com';
+// API base URL: resolved ONLY from Keith's RAW repo, the same source
+// keithsite uses (Keith's order, 2026-12-08). No hardcoded API address
+// lives in this file. The bot fetches keithapi.json at startup and
+// re-checks every 5 minutes, so editing the "url" in that JSON moves
+// the bot's API with no redeploy and no code change. Until the first
+// fetch lands (a second or so after boot, before WhatsApp connects)
+// apiBaseUrl is empty; if GitHub is unreachable, the last fetched
+// address is kept and the next cycle retries.
+let apiBaseUrl = '';
+const KEITH_API_URL_SOURCE = 'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Apiurl/keithapi.json';
+async function refreshApiBaseUrl() {
+    try {
+        const { data } = await axios.get(KEITH_API_URL_SOURCE, { timeout: 8000 });
+        const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+        const url = typeof parsed?.url === 'string' ? parsed.url.trim().replace(/\/+$/, '') : '';
+        if (url.startsWith('http') && url !== apiBaseUrl) {
+            apiBaseUrl = url;
+            apiUrl = url;
+            console.log(`[API] Base URL now ${url} (from keithapi.json)`);
+        }
+    } catch (_) {
+        // GitHub unreachable: keep the last fetched URL, try again
+        // on the next 5-minute cycle.
+    }
+}
+refreshApiBaseUrl();
+setInterval(refreshApiBaseUrl, 5 * 60 * 1000).unref?.();
 const chatbotApiUrl = process.env.CHATBOT_API_URL || 'https://ch.at/v1/chat/completions';
 const sessiondburl = process.env.KEITH_SESSION_DATABASE_URL || 'postgresql://postgres.iyxhodgvzipvdsmvcaop:Keith4189baraza%40@aws-0-eu-west-1.pooler.supabase.com:5432/postgres';
 global.KEITH_SESSION_DATABASE_URL = sessiondburl;
@@ -592,7 +618,8 @@ const expiryDisplay = getExpiryDisplay();
 //========================================================================================================================
 // apiUrl mirrors apiBaseUrl (defined at the top of this file, next to the axios import)
 // so existing code below that already uses `apiUrl` keeps working unchanged.
-const apiUrl = apiBaseUrl;
+// It is a `let`: refreshApiBaseUrl() repoints both when keithapi.json changes.
+let apiUrl = apiBaseUrl;
 
 // Chatbot API call. History is kept per chat, while userJid identifies the speaker.
 async function getAIResponse(message, chatJid, userJid, extraContext = '') {
@@ -901,20 +928,43 @@ async function forwardMediaToInbox(client, message) {
         const chatJid = contextInfo?.remoteJid || message.key?.remoteJid || '';
 
         // A sticker reply has no text at all, so it needs its own trigger
-        // path - and it stays STRICT: only a genuine reply to a STATUS saves.
-        // The Baileys rule (src/Utils/messages.ts, generateWAMessageContent):
-        // when a message quotes a message from a DIFFERENT chat, the quote's
-        // contextInfo.remoteJid is set to the quoted message's own chat. A
-        // status lives in "status@broadcast" and its reply is delivered 1:1
-        // to the author, so a status reply's contextInfo.remoteJid reads
-        // exactly "status@broadcast". The placeholder key, when WhatsApp
-        // sends one instead of inlining the quote, names the same chat.
+        // path - restricted to STATUS replies, but the evidence is accepted
+        // the way WhatsApp actually delivers it: the old working test (the
+        // chat JID containing status@broadcast), the exact contextInfo
+        // remoteJid, the placeholder key, OR the quoted message being found
+        // in the message store under status@broadcast by its stanzaId -
+        // any one of them proves the quote is a status. The exact-equality-
+        // only test that replaced the old one rejected real status replies
+        // whenever WhatsApp returned the remoteJid in any other form (LID
+        // addressing does this), which is why sticker status-saving
+        // silently stopped working.
+        // Get the quoted message first. A text/emoji trigger lives on
+        // extendedTextMessage, a sticker trigger lives on stickerMessage -
+        // both carry contextInfo when they're a reply. A status reply can
+        // also reference the status by id only (stanzaId), without inlining
+        // the quoted content, so fall back to the message store, keyed
+        // exactly as statuses are: remoteJid "status@broadcast" + the id.
+        // loadMessage is awaited - it is async in the store keith2 uses,
+        // and reading it synchronously always came back empty.
+        let quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
+                      || content.stickerMessage?.contextInfo?.quotedMessage;
+        let storedStatus = null;
+        if (!quotedMsg && contextInfo?.stanzaId) {
+            try {
+                storedStatus = (typeof store !== 'undefined' && store?.loadMessage)
+                    ? await store.loadMessage('status@broadcast', contextInfo.stanzaId)
+                    : null;
+                if (storedStatus?.message) quotedMsg = storedStatus.message;
+            } catch {}
+        }
         const isStatusReply = contextInfo?.remoteJid === 'status@broadcast'
-            || contextInfo?.placeholderKey?.remoteJid === 'status@broadcast';
+            || contextInfo?.placeholderKey?.remoteJid === 'status@broadcast'
+            || chatJid.includes('status@broadcast')
+            || !!storedStatus?.message;
         const isStickerReply = !!content.stickerMessage && isStatusReply;
 
         if (content.stickerMessage && contextInfo?.quotedMessage && !isStickerReply) {
-            console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}). Strict status@broadcast only.`);
+            console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}). Status replies only.`);
         }
 
         // Check if text matches any trigger word/emoji - not restricted to status@broadcast.
@@ -923,23 +973,6 @@ async function forwardMediaToInbox(client, message) {
 
         if (!matchedText && !isStickerReply) return;
 
-        // Get the quoted message. A text/emoji trigger lives on extendedTextMessage,
-        // a sticker trigger lives on stickerMessage - both carry contextInfo when
-        // they're a reply.
-        let quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
-                      || content.stickerMessage?.contextInfo?.quotedMessage;
-        if (!quotedMsg && isStickerReply && contextInfo?.stanzaId) {
-            // A strict status reply can reference the status by id only
-            // (stanzaId), without inlining the quoted content. Resolve the
-            // status from the message store, keyed exactly as statuses are:
-            // remoteJid "status@broadcast" + the status message id.
-            try {
-                const stored = (typeof store !== 'undefined' && store?.loadMessage)
-                    ? store.loadMessage('status@broadcast', contextInfo.stanzaId)
-                    : null;
-                if (stored?.message) quotedMsg = stored.message;
-            } catch {}
-        }
         if (!quotedMsg) {
             if (content.stickerMessage) {
                 console.log('[StatusSave] Sticker reply carried no quoted message - nothing to save.');
@@ -1013,6 +1046,10 @@ async function forwardMediaToInbox(client, message) {
                 { reuploadRequest: client.updateMediaMessage, logger: console }
             );
             await client.sendMessage(ownerJid, { sticker: buffer }, { quoted: message });
+        }
+
+        if (isStickerReply && (quotedMsg.imageMessage || quotedMsg.videoMessage || quotedMsg.audioMessage || quotedMsg.documentMessage || quotedMsg.stickerMessage)) {
+            console.log(`[StatusSave] Saved status media to inbox (sticker reply, status by ${contextInfo?.participant || message.key?.remoteJid || 'unknown'})`);
         }
 
     } catch (error) {
@@ -2145,121 +2182,486 @@ async function startKeith() {
             }
         });
 
-        // Auto view / auto like for statuses. This acts on the message KEY, so
-        // it also works when a status arrives as an undecryptable stub
-        // (messageStubType CIPHERTEXT, no message content): viewing and
-        // reacting need only remoteJid + id + participant, never the content.
-        client.ev.on('messages.upsert', async ({ messages }) => {
-            for (const m of messages || []) {
-                try {
-                    if (!m?.key || m.key.remoteJid !== 'status@broadcast' || m.key.fromMe) continue;
-                    if (!m.key.participant && !m.key.participantPn && !m.key.remoteJidAlt) continue;
-                    const settings = await getAutoStatusSettings();
-                    if (settings.autoviewStatus !== 'true' && settings.autoLikeStatus !== 'true') continue;
-                    const participantToUse = m.key.participantPn || m.key.remoteJidAlt || m.key.participant;
-                    const statusKey = {
-                        remoteJid: m.key.remoteJid,
-                        id: m.key.id,
-                        fromMe: m.key.fromMe,
-                        participant: participantToUse
-                    };
-                    if (!m.message) {
-                        console.log(`[AutoStatus] Status from ${participantToUse} arrived undecrypted (stub: ${(m.messageStubParameters || []).join(' | ') || 'unknown'}) — viewing/liking by key anyway`);
-                    }
-                    if (settings.autoviewStatus === 'true') {
-                        await client.readMessages([statusKey]);
-                        console.log(`[AutoViewStatus] Viewed status from ${participantToUse}`);
-                    }
-                    if (settings.autoLikeStatus === 'true' && m.key.participant) {
-                        const emojis = settings.statusLikeEmojis?.split(',') || ['👍'];
-                        const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
-                        const clienttech = jidNormalizedUser(client.user.id);
-                        await client.sendMessage(
-                            m.key.remoteJid,
-                            { react: { key: statusKey, text: randomEmoji } },
-                            { statusJidList: [participantToUse, clienttech] }
-                        );
-                        console.log(`[AutoLikeStatus] Liked status from ${participantToUse} with ${randomEmoji}`);
-                    }
-                } catch (statusError) {
-                    console.error('Error in auto status listener:', statusError);
-                }
-            }
-        });
+        // ===== BEGIN status handlers (inlined) =====
+// KEITH-MD — status view / like / reply handling
+// Adapted for KEITH-MD from the BWM-XMD PRO pattern (read as text, rewritten
+// for this bot — no BWM files, database or Baileys are used by this module).
+//
+// Why this shape works where the old in-handler block did not:
+//  1. Separate handlers, registered at connect time — NOT inside the main
+//     messages.upsert handler, which only ever sees messages[0] and returns
+//     early when a status arrives undecrypted (no .message).
+//  2. A raw CB:status stanza listener, so CIPHERTEXT statuses are caught too.
+//  3. The like threads onto the poster's LID identity first. A status is
+//     anchored to the LID — a reaction addressed only by phone number
+//     (participantPn / remoteJidAlt) never lands on it. The original status
+//     key is never rewritten; the LID only changes statusJidList routing.
+//  4. sendMessage returning is NOT treated as success. The like waits for
+//     WhatsApp's real ack (CB:ack,class:message, 15s), retries up to 3 times
+//     paced 2s apart (max 15/min), and only then is the status marked done.
+//     So the "Liked" log now means WhatsApp actually accepted it.
+//
+// Settings come from KEITH-MD's own getAutoStatusSettings()
+// (database/autostatus): autoviewStatus / autoLikeStatus / autoReplyStatus
+// as "true"/"false" strings, statusReplyText, statusLikeEmojis.
 
-        // Raw status tap (mirrors Toxic-MD's layer 1): WhatsApp also delivers
-        // statuses as top-level <status> stanzas, which never become
-        // messages.upsert events. This tap works from the stanza ATTRIBUTES
-        // alone (from / id / participant), so view + like fire even when the
-        // status content never decrypts, and every posted status is logged.
-        const keithStatusTapSeen = new Set();
-        if (client.ws && typeof client.ws.on === 'function') {
-            client.ws.on('CB:status', async (node) => {
-                try {
-                    const attrs = node?.attrs || {};
-                    const statusId = attrs.id || '';
-                    const participant = attrs.participant || attrs.participant_pn || '';
-                    if (attrs.from && attrs.from.endsWith('@g.us')) {
-                        console.log(`[AutoStatus] Group status stanza seen in ${attrs.from} from ${participant || 'unknown'} (id ${statusId || 'unknown'})`);
-                        return;
-                    }
-                    if (attrs.from !== 'status@broadcast') return;
-                    if (!statusId || !participant) return;
-                    console.log(`[AutoStatus] Status stanza seen: id ${statusId} from ${participant}`);
-                    if (keithStatusTapSeen.has(statusId)) return;
-                    keithStatusTapSeen.add(statusId);
-                    if (keithStatusTapSeen.size > 500) {
-                        const oldest = keithStatusTapSeen.values().next().value;
-                        keithStatusTapSeen.delete(oldest);
-                    }
-                    const settings = await getAutoStatusSettings();
-                    const wantView = settings.autoviewStatus === 'true';
-                    const wantLike = settings.autoLikeStatus === 'true';
-                    if (!wantView && !wantLike) return;
-                    const botJid = jidNormalizedUser(client.user.id);
-                    // Single pass under the poster's phone-number JID when
-                    // it is known. A status has no group for the resolver
-                    // to scan and the library's LID lookup never fetches,
-                    // so the old second pass (full resolver + a repeated
-                    // view/like) almost never resolved, yet always cost a
-                    // server query and a second fan-out — the drag Keith
-                    // felt — and LID-keyed reactions never match the
-                    // poster's status, so they vanished silently. The
-                    // cache-only lidMapping lookup below is instant.
-                    let posterJid = participant;
-                    if (posterJid.endsWith('@lid')) {
-                        try {
-                            const pn = await client.signalRepository?.lidMapping?.getPNForLID(posterJid);
-                            if (pn) posterJid = pn;
-                        } catch {}
-                    }
-                    const statusKey = { remoteJid: 'status@broadcast', id: statusId, participant: posterJid };
-                    if (wantView) {
-                        try {
-                            await client.readMessages([statusKey]);
-                            console.log(`[AutoViewStatus] Viewed status from ${posterJid} (raw tap)`);
-                        } catch (viewErr) {
-                            console.error(`[AutoViewStatus] View failed for ${posterJid}:`, viewErr?.message || viewErr);
-                        }
-                    }
-                    if (wantLike) {
-                        const emojis = settings.statusLikeEmojis?.split(',') || ['👍'];
-                        const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
-                        try {
-                            await client.sendMessage(
-                                'status@broadcast',
-                                { react: { key: statusKey, text: randomEmoji } },
-                                { statusJidList: [posterJid, botJid] }
-                            );
-                            console.log(`[AutoLikeStatus] Liked status from ${posterJid} with ${randomEmoji} (raw tap)`);
-                        } catch (likeErr) {
-                            console.error(`[AutoLikeStatus] Like failed for ${posterJid}:`, likeErr?.message || likeErr);
-                        }
-                    }
-                } catch (tapError) {
-                    console.error('Error in raw status tap:', tapError);
+const { randomBytes } = require('node:crypto');
+
+const STATUS_JID = 'status@broadcast';
+const DAY = 24 * 60 * 60 * 1000;
+const enabled = value => value === true || value === 'true' || value === 'on';
+
+// --- JID helpers (inlined; keep PN and LID in separate namespaces) ---
+function accountJid(value) {
+    if (typeof value !== 'string') return null;
+    const match = value.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
+    if (!match) return null;
+    return `${match[1]}@${match[2] === 'c.us' ? 's.whatsapp.net' : match[2]}`;
+}
+
+function phoneJid(value) {
+    const jid = accountJid(value);
+    if (jid) return jid.endsWith('@s.whatsapp.net') ? jid : null;
+    if (typeof value !== 'string' || !/^\+?[\d\s().-]+$/.test(value)) return null;
+    const digits = value.replace(/\D/g, '').replace(/^0+/, '');
+    return digits ? `${digits}@s.whatsapp.net` : null;
+}
+
+function describeStatusError(error) {
+    const code = error?.output?.statusCode || error?.statusCode || error?.code || 'SEND_FAILED';
+    const message = error?.message || (typeof error === 'string' ? error : 'Unknown send error');
+    return `${code}: ${message}`.replace(/[\r\n]+/g, ' ').slice(0, 300);
+}
+
+function statusPayload(message) {
+    for (let depth = 0; message && depth < 5; depth++) {
+        const wrapped = message.ephemeralMessage || message.viewOnceMessage || message.viewOnceMessageV2;
+        if (!wrapped) break;
+        message = wrapped.message;
+    }
+    const control = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage', 'messageContextInfo']);
+    return message && Object.entries(message).some(([type, value]) => value != null && !control.has(type));
+}
+
+// A status receipt/reaction references its key, not its decrypted media.
+// New contacts may arrive as CIPHERTEXT (Baileys StubType 2) until a direct
+// chat establishes a Signal session. Never require that chat to use the key.
+function statusEntry(msg, client, now = Date.now()) {
+    if (msg?.key?.remoteJid !== STATUS_JID || msg.key.fromMe || !msg.key.id) return null;
+    if (!statusPayload(msg.message) &&
+        !(!msg.message && [2, 'CIPHERTEXT'].includes(msg.messageStubType))) return null;
+    const rawAuthor = msg.key.participant || msg.participant || msg.key.participantLid ||
+        msg.key.participantPn;
+    const author = accountJid(rawAuthor);
+    if (!author) return null;
+    const own = [client.user?.id, client.user?.lid].map(accountJid).filter(Boolean);
+    const aliases = [author, msg.key.participantAlt, msg.key.participantLid,
+        msg.key.participantPn, msg.key.remoteJidAlt, msg.key.senderPn].map(accountJid).filter(Boolean);
+    if (aliases.some(jid => own.includes(jid))) return null;
+    const timestamp = Number(msg.messageTimestamp || 0) * 1000;
+    const expires = timestamp > 0 ? timestamp + DAY : now + DAY;
+    if (expires <= now) return null;
+    const key = { ...msg.key, participant: msg.key.participant || rawAuthor };
+    return { author, key, expires, id: JSON.stringify([author, key.id]), aliases };
+}
+
+function statusMessageFromStanza(node) {
+    const attrs = node?.attrs || {};
+    const rawAuthor = attrs.from === STATUS_JID ? attrs.participant : attrs.from;
+    if (!attrs.id || !accountJid(rawAuthor)) return null;
+    const key = {
+        remoteJid: STATUS_JID,
+        id: String(attrs.id),
+        fromMe: false,
+        participant: rawAuthor
+    };
+    const optionalKeys = {
+        participantPn: attrs.participant_pn || attrs.participantPn,
+        participantLid: attrs.participant_lid || attrs.participantLid,
+        participantAlt: attrs.participant_alt || attrs.participantAlt,
+        remoteJidAlt: attrs.remote_jid_alt || attrs.remoteJidAlt,
+        senderPn: attrs.sender_pn || attrs.senderPn
+    };
+    for (const [keyName, value] of Object.entries(optionalKeys)) {
+        if (accountJid(value)) key[keyName] = value;
+    }
+    const timestamp = Number(attrs.t);
+    return {
+        key,
+        messageStubType: 'CIPHERTEXT',
+        messageTimestamp: Number.isFinite(timestamp) ? timestamp : 0
+    };
+}
+
+// --- Generic queued action (used for view and reply) ---
+function createStatusAction(client, {
+    getSettings, state = new Map(), now = Date.now, onError = () => {},
+    onDiagnostic = () => {}, setting, stage, perform, minInterval = 0,
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+}) {
+    const pending = new Map();
+    let stopped = false;
+    let tail = Promise.resolve();
+    let lastAction = null;
+    const handleUpsert = ({ messages = [] } = {}) => {
+        if (stopped) return Promise.resolve();
+        for (const [id, expires] of state) {
+            if (expires <= now() || state.size > 2000) state.delete(id);
+        }
+        const jobs = [];
+        for (const msg of messages) {
+            const entry = statusEntry(msg, client, now());
+            if (!entry) continue;
+            if (state.has(entry.id)) continue;
+            if (pending.has(entry.id)) {
+                jobs.push(pending.get(entry.id));
+                continue;
+            }
+            const job = tail.catch(() => {}).then(async () => {
+                if (stopped || entry.expires <= now()) return;
+                if (lastAction !== null) {
+                    const wait = Math.max(0, lastAction + minInterval - now());
+                    if (wait) await sleep(wait);
                 }
+                if (stopped || entry.expires <= now()) return;
+                const settings = await getSettings();
+                if (stopped) return;
+                if (!enabled(settings[setting])) {
+                    onDiagnostic(stage, 'disabled');
+                    return;
+                }
+                lastAction = now();
+                const sent = await perform(entry, settings);
+                if (!stopped && sent !== false) {
+                    state.set(entry.id, entry.expires);
+                    onDiagnostic(stage, 'success');
+                }
+            }).catch(error => onError(error, stage))
+                .finally(() => pending.delete(entry.id));
+            pending.set(entry.id, job);
+            tail = job;
+            jobs.push(job);
+        }
+        return Promise.allSettled(jobs);
+    };
+    const handleStatusStanza = node => {
+        const message = statusMessageFromStanza(node);
+        return message ? handleUpsert({ messages: [message] }) : Promise.resolve();
+    };
+    const stop = () => { stopped = true; };
+    return { handleUpsert, handleStatusStanza, stop };
+}
+
+function createStatusViewer(client, options) {
+    return createStatusAction(client, {
+        ...options, setting: 'autoviewStatus', stage: 'view',
+        perform: entry => client.readMessages([entry.key])
+    });
+}
+
+function createStatusResponder(client, options) {
+    return createStatusAction(client, {
+        minInterval: 2000, ...options, setting: 'autoReplyStatus', stage: 'reply',
+        perform: async (entry, settings) => {
+            const text = settings.statusReplyText;
+            if (typeof text !== 'string' || !text.trim()) return false;
+            const recipient = entry.aliases.find(jid => jid.endsWith('@lid')) || entry.author;
+            const result = await client.sendMessage(recipient, { text });
+            if (!result) throw Object.assign(new Error('Empty status reply send result'), {
+                code: 'EMPTY_SEND_RESULT'
             });
+        }
+    });
+}
+
+// --- The reactor: LID-first routing + ack-verified send + retries ---
+// One queue per socket. Completed reactions can be shared across reconnects;
+// failed sends are never marked complete and may be retried on redelivery.
+function createStatusReactor(client, {
+    getSettings, state = new Map(),
+    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    random = Math.random, onError = () => {}, onDiagnostic = () => {},
+    minInterval = 2000, maxPerMinute = 15, maxAttempts = 3, ackTimeout = 15000
+}) {
+    const pending = new Map();
+    const acknowledgements = new Map();
+    const sentAt = [];
+    let tail = Promise.resolve();
+    let stopped = false;
+    let lastAttempt = null;
+
+    // Baileys resolves sendMessage after writing the stanza, BEFORE WhatsApp
+    // acknowledges it. A returned message alone is not proof of acceptance.
+    const canObserveAcks = typeof client.ws?.on === 'function';
+    function handleAck({ attrs = {} } = {}) {
+        const waiter = acknowledgements.get(attrs.id);
+        if (!waiter) return;
+        const code = Number(attrs.error || 0);
+        if (code) {
+            waiter.reject(Object.assign(new Error(`WhatsApp rejected the status reaction (${code})`), {
+                code: `STATUS_ACK_${code}`, statusCode: code
+            }));
+        } else {
+            waiter.resolve();
+        }
+    }
+    if (canObserveAcks) client.ws.on('CB:ack,class:message', handleAck);
+
+    function expectAck(id) {
+        if (!canObserveAcks) return { promise: Promise.resolve(), cancel() {} };
+        let timer;
+        const promise = new Promise((resolve, reject) => {
+            const finish = fn => value => {
+                clearTimeout(timer);
+                acknowledgements.delete(id);
+                fn(value);
+            };
+            const waiter = { resolve: finish(resolve), reject: finish(reject) };
+            acknowledgements.set(id, waiter);
+            timer = setTimeout(() => waiter.reject(Object.assign(
+                new Error('WhatsApp did not acknowledge the status reaction in time'),
+                { code: 'STATUS_ACK_TIMEOUT' }
+            )), ackTimeout);
+        });
+        promise.catch(() => {});
+        return { promise, cancel() { clearTimeout(timer); acknowledgements.delete(id); } };
+    }
+
+    function prune() {
+        for (const [id, record] of state) {
+            if (!pending.has(id) && (record.expires <= now() || state.size > 2000)) state.delete(id);
+        }
+    }
+
+    async function pace() {
+        while (!stopped) {
+            while (sentAt.length && now() - sentAt[0] >= 60000) sentAt.shift();
+            const wait = Math.max(
+                0,
+                lastAttempt === null ? 0 : lastAttempt + minInterval - now(),
+                sentAt.length >= maxPerMinute ? sentAt[0] + 60000 - now() : 0
+            );
+            if (!wait) return;
+            await sleep(wait);
+        }
+    }
+
+    async function refreshSessions(target, self) {
+        if (typeof client.getUSyncDevices !== 'function' || typeof client.assertSessions !== 'function') return;
+        const recipients = [...new Set([accountJid(target), accountJid(self)].filter(Boolean))];
+        const devices = await client.getUSyncDevices(recipients, false, false);
+        const jids = devices.map(device => {
+            if (device.jid) {
+                return recipients.includes(accountJid(device.jid)) ? device.jid : null;
+            }
+            const matches = recipients.filter(jid => jid.split('@')[0] === String(device.user));
+            const base = device.server
+                ? accountJid(`${device.user}@${device.server}`)
+                : matches.length === 1 ? matches[0] : null;
+            if (!base || !recipients.includes(base)) return null;
+            if (device.device != null && (!Number.isSafeInteger(device.device) || device.device < 0)) return null;
+            const [user, server] = base.split('@');
+            return `${user}${device.device ? `:${device.device}` : ''}@${server}`;
+        }).filter(Boolean);
+        if (jids.length) await client.assertSessions([...new Set(jids)], true);
+    }
+
+    async function routingJid(jid) {
+        if (jid.endsWith('@lid')) return jid;
+        // Only Baileys' verified account mapping — never a guessed number.
+        // A missing mapping leaves normal PN routing.
+        const lid = accountJid(await client.signalRepository?.lidMapping?.getLIDForPN?.(jid));
+        return lid?.endsWith('@lid') ? lid : jid;
+    }
+
+    async function react(key, author, recipient, record) {
+        if (stopped || record.done || record.expires <= now()) return;
+        let settings;
+        try {
+            settings = await getSettings();
+        } catch (error) {
+            onError(error, 'settings');
+            return;
+        }
+        if (!enabled(settings.autoLikeStatus)) {
+            onDiagnostic('like', 'disabled');
+            return;
+        }
+        const own = accountJid(client.user?.id) || accountJid(client.user?.lid);
+        const ownLid = accountJid(client.user?.lid);
+        if (author === own || author === ownLid || recipient === own) return;
+
+        for (let attempt = 1; attempt <= maxAttempts && !stopped; attempt++) {
+            let acknowledgement;
+            let target = recipient;
+            let self = own;
+            try {
+                await pace();
+                if (stopped || record.expires <= now()) return;
+                settings = await getSettings();
+                if (!enabled(settings.autoLikeStatus)) {
+                    onDiagnostic('like', 'disabled');
+                    return;
+                }
+                self = accountJid(client.user?.lid) || accountJid(client.user?.id);
+                if (!self) throw Object.assign(new Error('Bot not ready'), { code: 'BOT_NOT_READY' });
+                target = await routingJid(target);
+                self = await routingJid(self);
+                if (target === self) return;
+                const emojis = String(settings.statusLikeEmojis || '👍')
+                    .split(',').map(emoji => emoji.trim()).filter(Boolean);
+                if (!record.emoji) record.emoji = emojis[Math.floor(random() * emojis.length)] || '👍';
+                lastAttempt = now();
+                sentAt.push(lastAttempt);
+                onDiagnostic('like', 'attempt');
+                acknowledgement = expectAck(record.messageId);
+                const result = await client.sendMessage(STATUS_JID, {
+                    react: { key: { ...key }, text: record.emoji }
+                }, {
+                    statusJidList: [...new Set([target, self])],
+                    messageId: record.messageId
+                });
+                if (!result) throw Object.assign(new Error('Empty send result'), { code: 'EMPTY_SEND_RESULT' });
+                await acknowledgement.promise;
+                record.done = true;
+                onDiagnostic('like', 'success');
+                return;
+            } catch (error) {
+                if (stopped) return;
+                acknowledgement?.cancel();
+                const code = Number(error.output?.statusCode || error.statusCode);
+                if ([400, 401, 403, 404, 405, 410, 422].includes(code) || attempt === maxAttempts) {
+                    onError(error, 'reaction');
+                    return;
+                }
+                if (/no (?:open )?sessions?/i.test(error.message || '')) {
+                    try {
+                        await refreshSessions(target, self);
+                    } catch (refreshError) {
+                        onError(refreshError, 'session refresh');
+                    }
+                }
+                await sleep(attempt * 1000);
+            } finally {
+                acknowledgement?.cancel();
+            }
+        }
+    }
+
+    function handleUpsert({ messages = [] } = {}) {
+        if (stopped) return Promise.resolve();
+        prune();
+        const jobs = [];
+        for (const msg of messages) {
+            const entry = statusEntry(msg, client, now());
+            if (!entry) continue;
+            const { author, expires, id, key } = entry;
+            if (pending.has(id)) {
+                jobs.push(pending.get(id));
+                continue;
+            }
+            let record = state.get(id);
+            if (record?.done) continue;
+            if (!record) {
+                record = { expires, done: false, messageId: randomBytes(16).toString('hex').toUpperCase() };
+                state.set(id, record);
+            }
+            // Prefer native LIDs, including when the author key is PN and its
+            // alternate carries a LID. PN hints remain usable for PN-only posts.
+            const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
+                .map(accountJid).find(jid => jid?.endsWith('@lid'));
+            const recipient = lid || phoneJid(msg.key.participantPn) ||
+                phoneJid(msg.key.participantAlt) || phoneJid(msg.key.remoteJidAlt) ||
+                phoneJid(msg.key.senderPn) || author;
+            const job = tail.catch(() => {}).then(() => react(key, author, recipient, record))
+                .finally(() => { pending.delete(id); prune(); });
+            pending.set(id, job);
+            tail = job;
+            jobs.push(job);
+        }
+        return Promise.allSettled(jobs);
+    }
+
+    function handleStatusStanza(node) {
+        const message = statusMessageFromStanza(node);
+        return message ? handleUpsert({ messages: [message] }) : Promise.resolve();
+    }
+
+    return {
+        handleUpsert,
+        handleStatusStanza,
+        stop() {
+            stopped = true;
+            if (typeof client.ws?.off === 'function') client.ws.off('CB:ack,class:message', handleAck);
+            else client.ws?.removeListener?.('CB:ack,class:message', handleAck);
+            for (const waiter of [...acknowledgements.values()]) {
+                waiter.reject(Object.assign(new Error('Socket disconnected'), { code: 'STATUS_STOPPED' }));
+            }
+        }
+    };
+}
+
+function attachStatusStanzaListener(client, handlers = []) {
+    if (typeof client.ws?.on !== 'function') return () => {};
+    const onStatus = node => {
+        for (const handler of handlers) {
+            try {
+                const result = handler?.handleStatusStanza?.(node);
+                result?.catch?.(() => {});
+            } catch (_) {}
+        }
+    };
+    client.ws.on('CB:status', onStatus);
+    return () => {
+        if (typeof client.ws?.off === 'function') client.ws.off('CB:status', onStatus);
+        else client.ws?.removeListener?.('CB:status', onStatus);
+    };
+}
+
+// --- One-call wiring for KEITH-MD's index.js ---
+// Call once, right after the client is created. Registers the view, like
+// and reply handlers on their own messages.upsert listeners plus the raw
+// CB:status listener. Returns a stop() for reconnect cleanup.
+function attachStatusHandlers(client, { getSettings } = {}) {
+    if (typeof getSettings !== 'function') throw new Error('attachStatusHandlers needs getSettings');
+    const onError = (error, stage) =>
+        console.error(`[AutoStatus:${stage}]`, describeStatusError(error));
+    // No success logging: view/like/reply stay silent (Keith asked for the
+    // [AutoViewStatus]/[AutoLikeStatus] chatter gone). Real failures still
+    // surface through onError above.
+    const onDiagnostic = () => {};
+    const viewer = createStatusViewer(client, { getSettings, onError, onDiagnostic });
+    const reactor = createStatusReactor(client, { getSettings, onError, onDiagnostic });
+    const responder = createStatusResponder(client, { getSettings, onError, onDiagnostic });
+    // All three status-broadcast actions live here now: view, like, reply.
+    // The old main-handler status block in index.js is removed, so nothing
+    // replies twice. The reply goes to the poster directly (LID first),
+    // the BWM way — not quoted to the status.
+    const handlers = [viewer, reactor, responder];
+    for (const handler of handlers) client.ev.on('messages.upsert', handler.handleUpsert);
+    const detachStanza = attachStatusStanzaListener(client, handlers);
+    return {
+        handlers,
+        stop() {
+            detachStanza();
+            for (const handler of handlers) handler.stop?.();
+        }
+    };
+}
+        // ===== END status handlers (inlined) =====
+
+        // Status broadcast - BWM-pattern handlers, built into index.js
+        // (inlined at Keith's request; there is no lib/statusReactions.js).
+        // Attached once at connect time. They scan every message in each
+        // upsert plus a raw CB:status tap: auto view, auto like (threaded
+        // onto the poster's LID first, counted only once WhatsApp acks it)
+        // and auto reply. This replaces BOTH the old PN-first upsert
+        // listener and the old raw CB:status tap that used to live here,
+        // and the old status block in the main handler.
+        try {
+            attachStatusHandlers(client, { getSettings: getAutoStatusSettings });
+        } catch (statusErr) {
+            console.error('[AutoStatus] failed to attach:', statusErr);
         }
 
 
@@ -3410,35 +3812,9 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     }
 }
 
-// Handle status broadcast actions
-if (ms.key.remoteJid === "status@broadcast") {
-  try {
-    const settings = await getAutoStatusSettings();
-    const clienttech = jidNormalizedUser(client.user.id);
-    const fromJid = ms.key.participant || ms.key.remoteJid;
-
-    ms.message = getContentType(ms.message) === 'ephemeralMessage'
-      ? ms.message.ephemeralMessage.message
-      : ms.message;
-
-    // Auto view / auto like run in the dedicated status listener at connect
-    // time, which acts on every status key — including undecrypted stubs —
-    // so they are not repeated here. Only auto reply (needs the content)
-    // stays in this block.
-
-    // Auto Reply Status
-    if (settings.autoReplyStatus === "true" && !ms.key.fromMe) {
-      await client.sendMessage(
-        fromJid,
-        { text: settings.statusReplyText },
-        { quoted: ms }
-      );
-    }
-
-  } catch (error) {
-    console.error("Error handling status broadcast:", error);
-  }
-}
+// Status broadcast actions (auto view / auto like / auto reply) are
+// handled at connect time by the inlined attachStatusHandlers below -
+// not in this handler. See the attach block where the client is created.
 
     //========================================================================================================================
     //antilink
