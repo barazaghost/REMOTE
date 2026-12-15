@@ -17,11 +17,11 @@ async function uploadToUguu(filePath) {
     contentType: mimeType
   });
 
-  const response = await axios.post('https://uguu.se/upload.php', form, {
+  const response = await axios.post('https://uguu.me/upload.php', form, {
     headers: {
       ...form.getHeaders(),
-      'origin': 'https://uguu.se',
-      'referer': 'https://uguu.se/',
+      'origin': 'https://uguu.me',
+      'referer': 'https://uguu.me/',
       'user-agent': 'Mozilla/5.0'
     }
   });
