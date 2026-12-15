@@ -83,7 +83,7 @@ async function uploadToUguu(filePath) {
 //========================================================================================================================
 keith({
   pattern: "similarimage",
-  aliases: ["reverse", "similarimg", "reverseimage", "findimage"],
+  aliases: ["reverse", "similarimg", "reverseimage", "similarimages", "findimage"],
   category: "Search",
   description: "Find similar images using reverse image search"
 }, async (from, client, conText) => {
