@@ -73,14 +73,7 @@ const KeithLogger = require('./logger');
 const pino = require("pino");
 //const { dev, database, sessionName, session } = require("./settings");
 const axios = require("axios");
-// API base URL: resolved ONLY from Keith's RAW repo, the same source
-// keithsite uses (Keith's order, 2026-12-08). No hardcoded API address
-// lives in this file. The bot fetches keithapi.json at startup and
-// re-checks every 5 minutes, so editing the "url" in that JSON moves
-// the bot's API with no redeploy and no code change. Until the first
-// fetch lands (a second or so after boot, before WhatsApp connects)
-// apiBaseUrl is empty; if GitHub is unreachable, the last fetched
-// address is kept and the next cycle retries.
+
 let apiBaseUrl = '';
 const KEITH_API_URL_SOURCE = 'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Apiurl/keithapi.json';
 async function refreshApiBaseUrl() {
@@ -94,8 +87,7 @@ async function refreshApiBaseUrl() {
             console.log(`[API] Base URL now ${url} (from keithapi.json)`);
         }
     } catch (_) {
-        // GitHub unreachable: keep the last fetched URL, try again
-        // on the next 5-minute cycle.
+  
     }
 }
 refreshApiBaseUrl();
@@ -117,10 +109,7 @@ const pipeline = promisify(stream.pipeline);
 //========================================================================================================================
 // Database Imports
 //=====================================================================================================================
-// Add with other database imports
-// Add with other database imports
-// Add with other database imports
-// Add with other database imports
+
 const {
     initAntiSpamDB,
     getAntiSpamSettings,
@@ -248,10 +237,7 @@ const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 
 //=======================================================================================================================
 const scheduleMessage = () => {
-    // State lives on global because scheduleMessage() runs on every
-    // connection open (every reconnect): a fresh closure each time stacked
-    // duplicate timers and forgot the last send, so a restart after the
-    // Thursday/Sunday slot silently skipped that day entirely.
+    
     const state = global.__keithScheduleState || (global.__keithScheduleState = {
         lastSendTime: 0,
         sentForDate: null,
@@ -260,9 +246,6 @@ const scheduleMessage = () => {
     });
     const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000; // 24 hours (change to your preference)
 
-    // Remember the last sent slot date on disk too, so a process restart
-    // later the same day does not resend. Best effort only - hosts with an
-    // ephemeral filesystem simply fall back to the in-memory state.
     const markerFile = path.join(__dirname, '.last-scheduled-send.json');
     if (!state.markerLoaded) {
         state.markerLoaded = true;
@@ -276,16 +259,14 @@ const scheduleMessage = () => {
         try { fs.writeFileSync(markerFile, JSON.stringify({ sentForDate: dateKey })); } catch {}
     }
 
-    // Fetch text from URL. Returns true only when the update actually went
-    // out (or already went out for this slot date), so callers can retry a
-    // failed send instead of losing the day.
+    
     async function sendScheduledMessage(dateKey) {
         if (dateKey && state.sentForDate === dateKey) return true;
         if (state.sending) return false;
 
         const currentTime = Date.now();
 
-        // Check if enough time has passed since last send
+        
         if (currentTime - state.lastSendTime < MIN_DELAY_BETWEEN_SENDS) {
             const hoursLeft = Math.ceil((MIN_DELAY_BETWEEN_SENDS - (currentTime - state.lastSendTime)) / (60 * 60 * 1000));
             console.log(`⏰ Next message in ${hoursLeft} hours. Skipping...`);
@@ -297,12 +278,7 @@ const scheduleMessage = () => {
             const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt');
             const messageText = response.data;
 
-            // Try to fetch a media attachment for this scheduled message.
-            // media.json just needs a { "url": "..." } - any file type works
-            // (image, video, audio, pdf, vcf, etc.) since we detect the
-            // mimetype from the URL and route to the right message type.
-            // If media.json is missing/unreachable/empty, we fall back to
-            // sending the text only, same as before.
+            
             const mediaUrl = await fetchScheduledMediaUrl();
 
             if (mediaUrl) {
@@ -327,8 +303,7 @@ const scheduleMessage = () => {
         }
     }
 
-    // Fetches media.json ({ "url": "..." }) and returns the url, or null
-    // if it's missing/unreachable/empty. Never throws.
+
     async function fetchScheduledMediaUrl() {
         try {
             const res = await axios.get(
@@ -1029,22 +1004,37 @@ async function forwardMediaToInbox(client, message) {
             || chatJid.includes('status@broadcast');
         if (contextInfo?.stanzaId && (!quotedMsg || !hasStatusMarker)) {
             try {
-                storedStatus = (typeof store !== 'undefined' && store?.loadMessage)
-                    ? await store.loadMessage('status@broadcast', contextInfo.stanzaId)
-                    : null;
-                if (storedStatus?.message && !quotedMsg) quotedMsg = storedStatus.message;
+                if (typeof store !== 'undefined' && store?.loadMessage) {
+                    // The .save command works because WhatsApp inlines the
+                    // quoted media on a text reply; a sticker reply may
+                    // carry only the stanzaId. Look the quote up under
+                    // every JID form it could be stored with - status
+                    // broadcast first (a hit there also proves it is a
+                    // status), then the chat and the poster.
+                    const lookupJids = ['status@broadcast', message.key?.remoteJid, contextInfo.participant]
+                        .filter((jid, i, list) => jid && list.indexOf(jid) === i);
+                    for (const lookupJid of lookupJids) {
+                        const found = await store.loadMessage(lookupJid, contextInfo.stanzaId).catch(() => null);
+                        if (found?.message) {
+                            if (lookupJid === 'status@broadcast') storedStatus = found;
+                            if (!quotedMsg) quotedMsg = found.message;
+                            break;
+                        }
+                    }
+                }
             } catch {}
         }
         const isStatusReply = hasStatusMarker || !!storedStatus?.message;
 
-        // Owner fallback: the bot runs on the owner's own number, so his
-        // sticker reply to a status arrives fromMe in the poster's DM.
-        // When WhatsApp delivers that reply without any status marker at
-        // all (the old working setup carried contextInfo.remoteJid =
-        // "status@broadcast"; the current library's LID delivery often
-        // does not), his own sticker quoting media in a 1:1 chat is the
-        // save trigger. Other people's stickers still need a real status
-        // marker or store proof above, and groups/newsletters never count.
+        // Owner sticker = the .save pattern (Keith's order, 2026-12-15:
+        // "the save pattern works - if I reply with sticker in someone's
+        // status just save"). The .save command checks nothing but the
+        // quoted media - no status marker, no chat type - and it works.
+        // So his own sticker (fromMe, the bot runs on his number)
+        // quoting media saves it, exactly like .save, whatever chat form
+        // WhatsApp delivers the reply in and whether or not a status
+        // marker arrived. Other people's stickers still need a real
+        // status marker or store proof above.
         const quotedInner = quotedMsg?.viewOnceMessageV2?.message
             || quotedMsg?.viewOnceMessage?.message
             || quotedMsg?.ephemeralMessage?.message
@@ -1053,13 +1043,10 @@ async function forwardMediaToInbox(client, message) {
             || quotedInner?.audioMessage || quotedInner?.documentMessage
             || quotedInner?.stickerMessage);
         const chatKeyJid = message.key?.remoteJid || '';
-        const isOwnPrivateSticker = !!content.stickerMessage
+        const isOwnStickerSave = !!content.stickerMessage
             && !!message.key?.fromMe
-            && hasQuotedMedia
-            && !chatKeyJid.endsWith('@g.us')
-            && !chatKeyJid.endsWith('@newsletter')
-            && chatKeyJid !== 'status@broadcast';
-        const isStickerReply = !!content.stickerMessage && (isStatusReply || isOwnPrivateSticker);
+            && hasQuotedMedia;
+        const isStickerReply = !!content.stickerMessage && (isStatusReply || isOwnStickerSave);
 
         if (content.stickerMessage && contextInfo?.quotedMessage && !isStickerReply) {
             console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}, chat = ${chatKeyJid || 'none'}, fromMe = ${!!message.key?.fromMe}). Status replies only.`);
