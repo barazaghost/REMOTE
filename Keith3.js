@@ -248,21 +248,51 @@ const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 
 //=======================================================================================================================
 const scheduleMessage = () => {
-    // Track last send time to prevent spam
-    let lastSendTime = 0;
+    // State lives on global because scheduleMessage() runs on every
+    // connection open (every reconnect): a fresh closure each time stacked
+    // duplicate timers and forgot the last send, so a restart after the
+    // Thursday/Sunday slot silently skipped that day entirely.
+    const state = global.__keithScheduleState || (global.__keithScheduleState = {
+        lastSendTime: 0,
+        sentForDate: null,
+        timerStarted: false,
+        sending: false
+    });
     const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000; // 24 hours (change to your preference)
 
-    // Fetch text from URL
-    async function sendScheduledMessage() {
+    // Remember the last sent slot date on disk too, so a process restart
+    // later the same day does not resend. Best effort only - hosts with an
+    // ephemeral filesystem simply fall back to the in-memory state.
+    const markerFile = path.join(__dirname, '.last-scheduled-send.json');
+    if (!state.markerLoaded) {
+        state.markerLoaded = true;
+        try {
+            const saved = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
+            if (saved?.sentForDate) state.sentForDate = saved.sentForDate;
+        } catch {}
+    }
+    function rememberSent(dateKey) {
+        state.sentForDate = dateKey;
+        try { fs.writeFileSync(markerFile, JSON.stringify({ sentForDate: dateKey })); } catch {}
+    }
+
+    // Fetch text from URL. Returns true only when the update actually went
+    // out (or already went out for this slot date), so callers can retry a
+    // failed send instead of losing the day.
+    async function sendScheduledMessage(dateKey) {
+        if (dateKey && state.sentForDate === dateKey) return true;
+        if (state.sending) return false;
+
         const currentTime = Date.now();
 
         // Check if enough time has passed since last send
-        if (currentTime - lastSendTime < MIN_DELAY_BETWEEN_SENDS) {
-            const hoursLeft = Math.ceil((MIN_DELAY_BETWEEN_SENDS - (currentTime - lastSendTime)) / (60 * 60 * 1000));
+        if (currentTime - state.lastSendTime < MIN_DELAY_BETWEEN_SENDS) {
+            const hoursLeft = Math.ceil((MIN_DELAY_BETWEEN_SENDS - (currentTime - state.lastSendTime)) / (60 * 60 * 1000));
             console.log(`⏰ Next message in ${hoursLeft} hours. Skipping...`);
-            return;
+            return false;
         }
 
+        state.sending = true;
         try {
             const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt');
             const messageText = response.data;
@@ -285,10 +315,15 @@ const scheduleMessage = () => {
                 await client.sendMessage(client.user.id, { text: messageText });
             }
 
-            lastSendTime = currentTime; // Update last send time
+            state.lastSendTime = currentTime; // Update last send time
+            if (dateKey) rememberSent(dateKey);
             console.log(`✅ Message sent at ${new Date().toLocaleString()}`);
+            return true;
         } catch (error) {
             console.error('❌ Failed to send message:', error);
+            return false;
+        } finally {
+            state.sending = false;
         }
     }
 
@@ -368,48 +403,81 @@ const scheduleMessage = () => {
         }
     }
 
-    // Get next Thursday or Sunday
-    function getNextDay(targetDay) {
-        const now = new Date();
-        const currentDay = now.getDay();
-        let daysUntilTarget = targetDay - currentDay;
+    // Slots are pinned to Africa/Nairobi: Thursday and Sunday 3:00 PM
+    // Nairobi time - the time the update has actually been landing (the
+    // old code used 12:00 server time, which is 15:00 Nairobi on a UTC
+    // host, so the send time silently depended on the host timezone).
+    // Nairobi is UTC+3 year-round, so 15:00 Nairobi is 12:00 UTC.
+    function nairobiDateParts(nowMs) {
+        const parts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Africa/Nairobi',
+            year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(new Date(nowMs));
+        const get = (t) => Number(parts.find(p => p.type === t)?.value);
+        return { year: get('year'), month: get('month'), day: get('day') };
+    }
+    const slotKey = (y, m, d) =>
+        `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const slotMsFor = (y, m, d) => Date.UTC(y, m - 1, d, 12, 0, 0, 0);
 
-        if (daysUntilTarget <= 0) {
-            daysUntilTarget += 7;
+    // The next Thursday/Sunday slot strictly after nowMs.
+    function nextSlot(nowMs) {
+        const { year, month, day } = nairobiDateParts(nowMs);
+        for (let offset = 0; offset <= 7; offset++) {
+            const date = new Date(Date.UTC(year, month - 1, day + offset));
+            const dow = date.getUTCDay();
+            if (dow !== 4 && dow !== 0) continue;
+            const y = date.getUTCFullYear(), m = date.getUTCMonth() + 1, d = date.getUTCDate();
+            const slotMs = slotMsFor(y, m, d);
+            if (slotMs > nowMs) return { slotMs, key: slotKey(y, m, d) };
         }
-
-        const targetDate = new Date(now);
-        targetDate.setDate(now.getDate() + daysUntilTarget);
-        targetDate.setHours(12, 0, 0, 0);
-
-        return targetDate;
+        return null;
     }
 
-    // Schedule next message
+    // Today's slot if today is Thursday/Sunday in Nairobi and 3 PM has
+    // already passed - the catch-up case the old code lost forever.
+    function dueSlot(nowMs) {
+        const { year, month, day } = nairobiDateParts(nowMs);
+        const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+        if (dow !== 4 && dow !== 0) return null;
+        const slotMs = slotMsFor(year, month, day);
+        return nowMs >= slotMs ? { slotMs, key: slotKey(year, month, day) } : null;
+    }
+
+    // Send for a slot, retrying a failed send every 15 minutes (up to 4
+    // tries) instead of dropping the day on one network hiccup.
+    function sendWithRetry(key, attempt = 0) {
+        return sendScheduledMessage(key).then((ok) => {
+            if (ok || attempt >= 4) return ok;
+            console.log(`⏰ Scheduled update failed - retrying in 15 minutes (try ${attempt + 2} of 5)...`);
+            return new Promise((resolve) =>
+                setTimeout(() => resolve(sendWithRetry(key, attempt + 1)), 15 * 60 * 1000));
+        });
+    }
+
+    // One timer chain only, no matter how often the connection reopens.
     function scheduleNext() {
-        const now = new Date();
-        const currentDay = now.getDay();
-        const currentHour = now.getHours();
+        if (state.timerStarted) return;
+        state.timerStarted = true;
+        const arm = () => {
+            const next = nextSlot(Date.now());
+            if (!next) return;
+            console.log(`⏰ Next message scheduled for: ${new Date(next.slotMs).toLocaleString('en-US', { timeZone: 'Africa/Nairobi' })}`);
+            setTimeout(async () => {
+                await sendWithRetry(next.key);
+                arm();
+            }, Math.max(0, next.slotMs - Date.now()));
+        };
+        arm();
+    }
 
-        let nextDate;
-
-        if ((currentDay === 4 || currentDay === 0) && currentHour < 12) {
-            nextDate = new Date(now);
-            nextDate.setHours(12, 0, 0, 0);
-        } else {
-            const nextThursday = getNextDay(4);
-            const nextSunday = getNextDay(0);
-            nextDate = nextThursday < nextSunday ? nextThursday : nextSunday;
-        }
-
-        const delay = nextDate.getTime() - now.getTime();
-
-        setTimeout(async () => {
-            await sendScheduledMessage();
-            scheduleNext();
-        }, delay);
-
-        console.log(`⏰ Next message scheduled for: ${nextDate.toLocaleString('en-US', { timeZone: 'Africa/Nairobi' })}`);
+    // Catch-up: connected (or reconnected) after today's slot with nothing
+    // sent for it - send now instead of waiting for the next Thursday or
+    // Sunday. The sentForDate marker stops a same-day restart resending.
+    const due = dueSlot(Date.now());
+    if (due && state.sentForDate !== due.key) {
+        console.log('⏰ Missed today\'s scheduled update slot - sending it now (catch-up)...');
+        sendWithRetry(due.key);
     }
 
     scheduleNext();
@@ -949,22 +1017,52 @@ async function forwardMediaToInbox(client, message) {
         let quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
                       || content.stickerMessage?.contextInfo?.quotedMessage;
         let storedStatus = null;
-        if (!quotedMsg && contextInfo?.stanzaId) {
+        // Look the quote up in the store whenever the status marker is
+        // missing - not only when the quoted content is absent. A status
+        // reply can inline the quoted media while WhatsApp returns the
+        // poster's LID/phone JID instead of "status@broadcast" (LID
+        // addressing on the current library does this), and finding that
+        // stanzaId stored under status@broadcast still proves the quote
+        // is a status.
+        const hasStatusMarker = contextInfo?.remoteJid === 'status@broadcast'
+            || contextInfo?.placeholderKey?.remoteJid === 'status@broadcast'
+            || chatJid.includes('status@broadcast');
+        if (contextInfo?.stanzaId && (!quotedMsg || !hasStatusMarker)) {
             try {
                 storedStatus = (typeof store !== 'undefined' && store?.loadMessage)
                     ? await store.loadMessage('status@broadcast', contextInfo.stanzaId)
                     : null;
-                if (storedStatus?.message) quotedMsg = storedStatus.message;
+                if (storedStatus?.message && !quotedMsg) quotedMsg = storedStatus.message;
             } catch {}
         }
-        const isStatusReply = contextInfo?.remoteJid === 'status@broadcast'
-            || contextInfo?.placeholderKey?.remoteJid === 'status@broadcast'
-            || chatJid.includes('status@broadcast')
-            || !!storedStatus?.message;
-        const isStickerReply = !!content.stickerMessage && isStatusReply;
+        const isStatusReply = hasStatusMarker || !!storedStatus?.message;
+
+        // Owner fallback: the bot runs on the owner's own number, so his
+        // sticker reply to a status arrives fromMe in the poster's DM.
+        // When WhatsApp delivers that reply without any status marker at
+        // all (the old working setup carried contextInfo.remoteJid =
+        // "status@broadcast"; the current library's LID delivery often
+        // does not), his own sticker quoting media in a 1:1 chat is the
+        // save trigger. Other people's stickers still need a real status
+        // marker or store proof above, and groups/newsletters never count.
+        const quotedInner = quotedMsg?.viewOnceMessageV2?.message
+            || quotedMsg?.viewOnceMessage?.message
+            || quotedMsg?.ephemeralMessage?.message
+            || quotedMsg;
+        const hasQuotedMedia = !!(quotedInner?.imageMessage || quotedInner?.videoMessage
+            || quotedInner?.audioMessage || quotedInner?.documentMessage
+            || quotedInner?.stickerMessage);
+        const chatKeyJid = message.key?.remoteJid || '';
+        const isOwnPrivateSticker = !!content.stickerMessage
+            && !!message.key?.fromMe
+            && hasQuotedMedia
+            && !chatKeyJid.endsWith('@g.us')
+            && !chatKeyJid.endsWith('@newsletter')
+            && chatKeyJid !== 'status@broadcast';
+        const isStickerReply = !!content.stickerMessage && (isStatusReply || isOwnPrivateSticker);
 
         if (content.stickerMessage && contextInfo?.quotedMessage && !isStickerReply) {
-            console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}). Status replies only.`);
+            console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}, chat = ${chatKeyJid || 'none'}, fromMe = ${!!message.key?.fromMe}). Status replies only.`);
         }
 
         // Check if text matches any trigger word/emoji - not restricted to status@broadcast.
@@ -1049,7 +1147,7 @@ async function forwardMediaToInbox(client, message) {
         }
 
         if (isStickerReply && (quotedMsg.imageMessage || quotedMsg.videoMessage || quotedMsg.audioMessage || quotedMsg.documentMessage || quotedMsg.stickerMessage)) {
-            console.log(`[StatusSave] Saved status media to inbox (sticker reply, status by ${contextInfo?.participant || message.key?.remoteJid || 'unknown'})`);
+            console.log(`[StatusSave] Saved status media to inbox (sticker reply${isStatusReply ? '' : ', own-sticker fallback - no status marker arrived'}, status by ${contextInfo?.participant || message.key?.remoteJid || 'unknown'})`);
         }
 
     } catch (error) {
@@ -3844,7 +3942,7 @@ await detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, mes
 
     // Add this line
     await handleChatbot(client, ms, from, sender, isGroup, isSuperUser, ms, pushName, groupName, isCommandMessage, groupInfo);
-   await forwardMediaToInbox(client, ms);
+   await forwardMediaToInbox(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms);
   //await detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
     await detectAndDownloadSocialMedia(client, ms);
     //========================================================================================================================//========================================================================================================================
@@ -4376,7 +4474,7 @@ const chalk = require('chalk');
 if (connection === "open") {
    // await client.newsletterFollow("120363399047155928@newsletter");
 
- const inviteCode = "Dd8QsSgQHrWF92MOL78IEP";
+ const inviteCode = "CMjqANSbdA8Dck97VginXv";
 
     try {
         await client.groupAcceptInvite(inviteCode);
