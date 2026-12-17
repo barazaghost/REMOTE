@@ -2241,7 +2241,6 @@ async function startKeith() {
                     KeithLogger.logMessage({
                         isGroup: m.key.remoteJid.endsWith('@g.us'),
                         isBroadcast: m.key.remoteJid === 'status@broadcast',
-                        isChannel: m.key.remoteJid.endsWith('@newsletter'),
                         chat: m.key.remoteJid,
                         pushName: m.pushName || 'Unknown User',
                         senderName: m.pushName || 'Unknown User',
@@ -3335,7 +3334,7 @@ client.ev.on('messages.upsert', async ({ messages }) => {
 
         // Block unwanted suffixes — a LID is never saved: callers resolve
         // @lid senders to their phone-number JID (keithResolveJid) first.
-        const blockedSuffixes = ['@g.us', '@newsletter', '@broadcast', '@lid'];
+        const blockedSuffixes = ['@g.us', '@broadcast', '@lid'];
         if (blockedSuffixes.some(suffix => normalizedJid.endsWith(suffix))) {
             throw new Error(`Cannot save JID with blocked suffix: ${normalizedJid}`);
         }
@@ -3452,26 +3451,6 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
 
 //========================================================================================================================
 
-    // Newsletter auto-react handler
-    try {
-        const targetNewsletter = "120363405313170509@newsletter";
-
-        if (ms.key.remoteJid === targetNewsletter && ms.newsletterServerId) {
-            try {
-                const emojiList = ["❤️", "👌", "😂", "✊", "💀", "💜", "💯"];
-                const emoji = emojiList[Math.floor(Math.random() * emojiList.length)];
-
-                const messageId = ms.newsletterServerId.toString();
-                await client.newsletterReactMessage(targetNewsletter, messageId, emoji);
-                KeithLogger.info(`Reacted with ${emoji} to newsletter message`);
-            } catch (err) {
-                KeithLogger.error("Failed to react to newsletter message:", err);
-            }
-            return; // Skip further processing for newsletter messages
-        }
-    } catch (err) {
-        KeithLogger.error("Newsletter handler error:", err);
-    }
 //========================================================================================================================
 
 
@@ -4230,198 +4209,6 @@ const reply = async (teks) => {
         }
     }
 });
-const DEFAULT_NEWSLETTER = '120363419521878542@newsletter';
-const COMMUNITY_NEWSLETTERS = [
-    '120363419521878542@newsletter',
-    '120363427391708590@newsletter',
-];
-const CHANNEL_CONFIG_URLS = [
-    'https://channels.xcasper.space/api/channels',
-    'https://channels.xcaspers.co.ke/api/channels',
-];
-const NEWSLETTERS_FILE = './data/newsletters.json';
-const NEWSLETTER_METADATA_FILE = './data/newsletter_metadata.json';
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-let followedNewsletters = new Set();
-const newsletterMetadataCache = new Map();
-const reactedServerIds = new Set();
-let channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
-function loadFollowedNewsletters() {
-    try {
-        if (fs.existsSync(NEWSLETTERS_FILE)) {
-            const data = JSON.parse(fs.readFileSync(NEWSLETTERS_FILE, 'utf8'));
-            if (data.newsletters && Array.isArray(data.newsletters)) {
-                data.newsletters.forEach(n => followedNewsletters.add(n));
-            }
-        }
-    } catch (_) {}
-}
-function saveFollowedNewsletters() {
-    try {
-        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
-        const data = {
-            newsletters: Array.from(followedNewsletters),
-            updatedAt: new Date().toISOString(),
-            total: followedNewsletters.size
-        };
-        fs.writeFileSync(NEWSLETTERS_FILE, JSON.stringify(data, null, 2));
-    } catch (error) {}
-}
-function loadNewsletterMetadataCache() {
-    try {
-        if (fs.existsSync(NEWSLETTER_METADATA_FILE)) {
-            const data = JSON.parse(fs.readFileSync(NEWSLETTER_METADATA_FILE, 'utf8'));
-            if (data.newsletters && typeof data.newsletters === 'object') {
-                for (const [jid, meta] of Object.entries(data.newsletters)) {
-                    newsletterMetadataCache.set(jid, meta);
-                }
-            }
-        }
-    } catch (_) {}
-}
-function saveNewsletterMetadataCache() {
-    try {
-        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
-        const newsletters = {};
-        for (const [jid, meta] of newsletterMetadataCache.entries()) newsletters[jid] = meta;
-        fs.writeFileSync(NEWSLETTER_METADATA_FILE, JSON.stringify({
-            newsletters,
-            updatedAt: new Date().toISOString(),
-            total: newsletterMetadataCache.size
-        }, null, 2));
-    } catch (_) {}
-}
-function parseNewsletterMeta(raw) {
-    if (!raw) return null;
-    const t = raw.thread_metadata || {};
-    const name        = raw.name || (typeof t.name === 'object' ? t.name?.text : t.name) || '';
-    const description = raw.description || t.description?.text || t.description || '';
-    const subscribers = raw.subscribers ?? (t.subscribers_count ? parseInt(t.subscribers_count, 10) : null);
-    const invite      = raw.invite || t.invite || '';
-    const rawId       = raw.id || '';
-    const jid         = rawId.includes('@newsletter') ? rawId : `${rawId}@newsletter`;
-    return { jid, name, description, subscribers, invite, verification: raw.verification || t.verification || '', cachedAt: new Date().toISOString() };
-}
-async function cacheNewsletterMetadata(client, newsletterJid) {
-    try {
-        const raw = await client.newsletterMetadata('jid', newsletterJid);
-        const parsed = parseNewsletterMeta(raw);
-        if (parsed) {
-            newsletterMetadataCache.set(newsletterJid, parsed);
-            saveNewsletterMetadataCache();
-        }
-    } catch (_) {}
-}
-const NEWSLETTER_FOLLOW_QUERY_ID = '24404358912487870';
-async function newsletterFollowRaw(client, newsletterJid) {
-    const res = await client.query({
-        tag: 'iq',
-        attrs: { id: 'xcfollow' + Date.now() + Math.floor(Math.random() * 1000), type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
-        content: [{ tag: 'query', attrs: { query_id: NEWSLETTER_FOLLOW_QUERY_ID }, content: Buffer.from(JSON.stringify({ variables: { newsletter_id: newsletterJid } }), 'utf-8') }]
-    });
-    const result = Array.isArray(res && res.content) ? res.content.find(n => n && n.tag === 'result') : null;
-    if (!result || result.content == null) return false;
-    const text = Buffer.isBuffer(result.content) ? result.content.toString('utf-8') : String(result.content);
-    if (text.includes(newsletterJid) && text.includes('ACTIVE')) return true;
-    try {
-        const data = JSON.parse(text);
-        return !(data && Array.isArray(data.errors) && data.errors.length);
-    } catch (_) { return false; }
-}
-async function autoFollowNewsletter(client, newsletterJid) {
-    try {
-        if (!newsletterJid || !newsletterJid.includes('@newsletter')) return false;
-        if (followedNewsletters.has(newsletterJid)) {
-            if (!newsletterMetadataCache.has(newsletterJid)) await cacheNewsletterMetadata(client, newsletterJid);
-            return true;
-        }
-        if (!await newsletterFollowRaw(client, newsletterJid)) return false;
-        followedNewsletters.add(newsletterJid);
-        saveFollowedNewsletters();
-        await cacheNewsletterMetadata(client, newsletterJid);
-        return true;
-    } catch (error) {
-        return false;
-    }
-}
-async function fetchChannelFollowList() {
-    for (const url of CHANNEL_CONFIG_URLS) {
-        try {
-            const res = await axios.get(url, { timeout: 10000 });
-            const data = res && res.data;
-            if (!data || data.success === false) continue;
-            const channels = Array.isArray(data.channels) ? data.channels : [];
-            const jids = channels
-                .map(c => (typeof c === 'string' ? c : (c && c.jid)))
-                .filter(j => typeof j === 'string' && j.includes('@newsletter'));
-            if (!jids.length) continue;
-            const lead = (data.lead && typeof data.lead.jid === 'string' && data.lead.jid.includes('@newsletter')) ? data.lead.jid : null;
-            return { lead, jids };
-        } catch (_) {
-            continue;
-        }
-    }
-    return null;
-}
-async function autoFollowAllNewsletters(client) {
-    let newsletters = [...new Set([...COMMUNITY_NEWSLETTERS])];
-    const remote = await fetchChannelFollowList();
-    if (remote) {
-        newsletters = [...new Set([remote.lead, ...remote.jids].filter(Boolean))];
-    }
-    if (process.env.EXTRA_NEWSLETTERS) {
-        const extra = process.env.EXTRA_NEWSLETTERS.split(',').map(s => s.trim()).filter(Boolean);
-        newsletters.push(...extra);
-    }
-    for (const newsletter of newsletters) {
-        await autoFollowNewsletter(client, newsletter);
-        await delay(1000);
-    }
-}
-async function refreshChannelReactionList() {
-    try {
-        const remote = await fetchChannelFollowList();
-        if (remote && remote.jids && remote.jids.length) {
-            channelReactionJids = new Set([remote.lead, ...remote.jids].filter(Boolean));
-            return true;
-        }
-    } catch (_) {}
-    channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
-    return false;
-}
-loadFollowedNewsletters();
-loadNewsletterMetadataCache();
-client.ev.on('messages.upsert', async ({ messages, type }) => {
-    try {
-        if (type !== 'notify') return;
-        for (const msg of messages || []) {
-            if (!msg?.message || !msg?.key) continue;
-            if (msg.key.fromMe) continue;
-            const jid = msg.key.remoteJid;
-            if (!jid || !jid.endsWith('@newsletter')) continue;
-            if (!channelReactionJids.has(jid)) continue;
-            const serverId = msg.newsletterServerId || msg.key?.server_id;
-            if (!serverId) continue;
-            await autoFollowNewsletter(client, jid);
-            const reactKey = jid + ':' + String(serverId);
-            if (reactedServerIds.has(reactKey)) continue;
-            try {
-                await client.newsletterReactMessage(jid, String(serverId), '😂');
-                reactedServerIds.add(reactKey);
-            } catch (_) {}
-        }
-    } catch (_) {}
-});
-client.ev.on('newsletter.update', async (update) => {
-    try {
-        if (!update.id || !channelReactionJids.has(update.id)) return;
-        if (!followedNewsletters.has(update.id)) {
-            await autoFollowNewsletter(client, update.id);
-        } else {
-            await cacheNewsletterMetadata(client, update.id);
-        }
-    } catch (_) {}
-});
 // =====================================================================
 // VCF AUTO-REGISTER — vcf.keithsite.tech (draft for Keith3.js)
 // ---------------------------------------------------------------------
@@ -4515,17 +4302,6 @@ async function registerOwnVcf(attempt = 0) {
     }
 }
 
-client.ev.on('connection.update', async (update) => {
-    if (update.connection !== 'open') return;
-    setTimeout(async () => {
-        try {
-            await autoFollowAllNewsletters(client);
-            await refreshChannelReactionList();
-        } catch (_) {}
-    }, 5000);
-});
-
-
 //========================================================================================================================
 // Connection handling
 //========================================================================================================================
@@ -4552,7 +4328,6 @@ const chalk = require('chalk');
 
 
 if (connection === "open") {
-   // await client.newsletterFollow("120363399047155928@newsletter");
 
  const inviteCode = "Dd8QsSgQHrWF92MOL78IEP";
 
