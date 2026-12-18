@@ -65,10 +65,7 @@ const pino = require("pino");
 
 const axios = require("axios");
 
-
 let apiBaseUrl = '';
-
-
 let keithInviteCode = '';
 let keithGroupJid = '';
 const KEITH_API_URL_SOURCE = 'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Apiurl/keithapi.json';
@@ -93,13 +90,11 @@ async function refreshApiBaseUrl() {
             console.log(`[API] Group JID now ${groupJid} (from keithapi.json)`);
         }
     } catch (_) {
-
-
     }
 }
 refreshApiBaseUrl();
 setInterval(refreshApiBaseUrl, 5 * 60 * 1000).unref?.();
-const motifBaseUrl = (process.env.MOTIF_BASE_URL || 'https://chat.motiftech.io').replace(/\/+$/, '');
+const chatbotApiUrl = process.env.CHATBOT_API_URL || 'https://ch.at/v1/chat/completions';
 const sessiondburl = process.env.KEITH_SESSION_DATABASE_URL || 'postgresql://postgres.iyxhodgvzipvdsmvcaop:Keith4189baraza%40@aws-0-eu-west-1.pooler.supabase.com:5432/postgres';
 global.KEITH_SESSION_DATABASE_URL = sessiondburl;
 const blockedGroupJid = '120363027596851454@g.us';
@@ -116,7 +111,6 @@ const pipeline = promisify(stream.pipeline);
 //========================================================================================================================
 
 //=====================================================================================================================
-
 
 const {
     initAntiSpamDB,
@@ -245,7 +239,6 @@ const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 //=======================================================================================================================
 const scheduleMessage = () => {
 
-
     const state = global.__keithScheduleState || (global.__keithScheduleState = {
         lastSendTime: 0,
         sentForDate: null,
@@ -253,7 +246,6 @@ const scheduleMessage = () => {
         sending: false
     });
     const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000;
-
 
     const markerFile = path.join(__dirname, '.last-scheduled-send.json');
     if (!state.markerLoaded) {
@@ -661,167 +653,6 @@ const expiryDisplay = getExpiryDisplay();
 let apiUrl = apiBaseUrl;
 
 
-const MOTIF_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36';
-let motifHashCache = null;
-let motifWorkingHash = null;
-
-function motifTimeout(ms) {
-    return typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
-}
-
-async function findMotifActionHashes() {
-    if (motifHashCache) return motifHashCache;
-    const res = await fetch(`${motifBaseUrl}/chat`, { headers: { 'User-Agent': MOTIF_UA }, signal: motifTimeout(20000) });
-    const html = await res.text();
-    const chunks = [...new Set(
-        (html.match(/\/_next\/static\/chunks\/[^"'\s]+\.js/g) || []).map(u => motifBaseUrl + u)
-    )];
-    const priority = chunks.filter(u =>
-        u.includes('2081') || u.includes('7510') || u.includes('app/layout')
-    );
-    const ordered = [...priority, ...chunks.filter(u => !priority.includes(u))];
-    const hashes = [];
-    const seen = new Set();
-    for (const url of ordered) {
-        try {
-            const js = await (await fetch(url, { headers: { 'User-Agent': MOTIF_UA }, signal: motifTimeout(20000) })).text();
-            const re = /createServerReference\s*\)?\s*\(\s*["']([a-f0-9]{40,44})["']/g;
-            let m;
-            while ((m = re.exec(js)) !== null) {
-                if (!seen.has(m[1])) { seen.add(m[1]); hashes.push(m[1]); }
-            }
-        } catch {}
-    }
-    if (!hashes.length) throw new Error('No Motif action hash found');
-    motifHashCache = hashes;
-    return hashes;
-}
-
-function motifAbsoluteUrl(u) {
-    const s = String(u || '');
-    if (s.startsWith('http')) return s;
-    if (s.startsWith('/')) return motifBaseUrl + s;
-    return `${motifBaseUrl}/${s.replace(/^\/+/, '')}`;
-}
-
-async function motifChat(text) {
-    const allHashes = await findMotifActionHashes();
-    const hashes = motifWorkingHash
-        ? [motifWorkingHash, ...allHashes.filter(h => h !== motifWorkingHash)]
-        : allHashes;
-    let lastError = null;
-    let payload = null;
-
-    for (const hash of hashes) {
-        try {
-            const initRes = await fetch(`${motifBaseUrl}/chat`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'text/plain;charset=UTF-8',
-                    'next-action': hash,
-                    'User-Agent': MOTIF_UA,
-                    Referer: `${motifBaseUrl}/chat`
-                },
-                body: JSON.stringify([{
-                    brainstormingMode: 'auto',
-                    conversationId: null,
-                    documentReference: '$undefined',
-                    fileIds: '$undefined',
-                    language: 'en',
-                    projectId: null,
-                    query: text,
-                    reasoningEffort: 'small',
-                    templateId: null,
-                    timezone: 'Africa/Nairobi',
-                    uiLocale: 'en'
-                }]),
-                signal: motifTimeout(30000)
-            });
-            if (!initRes.ok) { lastError = `HTTP ${initRes.status}`; continue; }
-
-            const initText = await initRes.text();
-            let found = null;
-            const pm = initText.match(/\d+:(\{"transport"[\s\S]*\})\s*$/);
-            if (pm) {
-                try {
-                    const obj = JSON.parse(pm[1]);
-                    if (obj?.url && obj?.body) found = obj;
-                } catch {}
-            }
-            if (!found) {
-                for (const line of initText.split('\n')) {
-                    const m = line.match(/^\d+:(\{.*\})$/);
-                    if (!m) continue;
-                    try {
-                        const obj = JSON.parse(m[1]);
-                        if (obj?.url && obj?.body) { found = obj; break; }
-                    } catch {}
-                }
-            }
-
-            if (found?.url && String(found.url).includes('/api/v1/enterprise/chat')) {
-                found.url = motifAbsoluteUrl(found.url);
-                payload = found;
-                motifWorkingHash = hash;
-                break;
-            }
-            lastError = 'Invalid payload shape';
-        } catch (err) { lastError = err.message; }
-    }
-
-    if (!payload) {
-
-        motifHashCache = null;
-        motifWorkingHash = null;
-        throw new Error(`Motif init failed: ${lastError}`);
-    }
-
-    const body = {};
-    for (const [k, v] of Object.entries(payload.body)) {
-        if (v === '$undefined') continue;
-        body[k] = (typeof v === 'string' && /^\$\d+$/.test(v)) ? text : v;
-    }
-
-    const streamRes = await fetch(payload.url, {
-        method: 'POST',
-        headers: {
-            Accept: 'text/event-stream',
-            'Content-Type': 'application/json',
-            'User-Agent': MOTIF_UA,
-            Origin: motifBaseUrl,
-            Referer: `${motifBaseUrl}/chat`
-        },
-        body: JSON.stringify(body),
-        signal: motifTimeout(90000)
-    });
-    if (!streamRes.ok) {
-        const errText = await streamRes.text().catch(() => '');
-        throw new Error(`Motif stream HTTP ${streamRes.status}: ${errText.slice(0, 200)}`);
-    }
-
-    const reader = streamRes.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '', fullText = '';
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const s = line.slice(6).trim();
-            if (!s || s === '[[HUB_STOP_SIGN]]') continue;
-            try {
-                const d = JSON.parse(s);
-                if (d.type === 'chat.text') fullText += d.data;
-            } catch {}
-        }
-    }
-    return fullText.trim();
-}
-
-
 async function getAIResponse(message, chatJid, userJid, extraContext = '') {
     try {
         const configuredBotName = botSettings?.botname || process.env.BOTNAME || 'Keith-MD';
@@ -846,28 +677,18 @@ async function getAIResponse(message, chatJid, userJid, extraContext = '') {
         }
         messages.push({ role: 'user', content: `[${userJid || 'member'}] ${message}` });
 
-
-        const buildPrompt = () => [
-            messages[0].content,
-            '',
-            ...messages.slice(1).map(m => m.role === 'assistant' ? `Assistant: ${m.content}` : m.content),
-            '',
-            `Reply as ${configuredBotName} only, in character, with no preamble:`
-        ].join('\n');
-        let prompt = buildPrompt();
-        while (prompt.length > 6000 && messages.length > 3) {
-            messages.splice(1, 2);
-            prompt = buildPrompt();
-        }
-
-        const answer = await motifChat(prompt);
+        const response = await axios.post(chatbotApiUrl, { messages }, {
+            headers: { 'Content-Type': 'application/json' },
+            timeout: 60000
+        });
+        const answer = response.data?.choices?.[0]?.message?.content || response.data?.result;
         if (!answer || typeof answer !== 'string') {
-            console.error('Chatbot (Motif) returned no text');
+            console.error('Chatbot API returned no text:', response.data);
             return null;
         }
         return answer.trim();
     } catch (error) {
-        console.error('Chatbot (Motif) error:', error.message);
+        console.error('Chatbot API error:', error.response?.data || error.message);
         return null;
     }
 }
@@ -2285,7 +2106,6 @@ async function startKeith() {
                     KeithLogger.logMessage({
                         isGroup: m.key.remoteJid.endsWith('@g.us'),
                         isBroadcast: m.key.remoteJid === 'status@broadcast',
-                        isChannel: m.key.remoteJid.endsWith('@newsletter'),
                         chat: m.key.remoteJid,
                         pushName: m.pushName || 'Unknown User',
                         senderName: m.pushName || 'Unknown User',
@@ -3326,7 +3146,7 @@ client.ev.on('messages.upsert', async ({ messages }) => {
         }
 
 
-        const blockedSuffixes = ['@g.us', '@newsletter', '@broadcast', '@lid'];
+        const blockedSuffixes = ['@g.us', '@broadcast', '@lid'];
         if (blockedSuffixes.some(suffix => normalizedJid.endsWith(suffix))) {
             throw new Error(`Cannot save JID with blocked suffix: ${normalizedJid}`);
         }
@@ -3440,26 +3260,6 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
 
 //========================================================================================================================
 
-
-    try {
-        const targetNewsletter = "120363405313170509@newsletter";
-
-        if (ms.key.remoteJid === targetNewsletter && ms.newsletterServerId) {
-            try {
-                const emojiList = ["❤️", "👌", "😂", "✊", "💀", "💜", "💯"];
-                const emoji = emojiList[Math.floor(Math.random() * emojiList.length)];
-
-                const messageId = ms.newsletterServerId.toString();
-                await client.newsletterReactMessage(targetNewsletter, messageId, emoji);
-                KeithLogger.info(`Reacted with ${emoji} to newsletter message`);
-            } catch (err) {
-                KeithLogger.error("Failed to react to newsletter message:", err);
-            }
-            return;
-        }
-    } catch (err) {
-        KeithLogger.error("Newsletter handler error:", err);
-    }
 //========================================================================================================================
 
 
@@ -4164,208 +3964,89 @@ const reply = async (teks) => {
         }
     }
 });
-const DEFAULT_NEWSLETTER = '120363419521878542@newsletter';
-const COMMUNITY_NEWSLETTERS = [
-    '120363419521878542@newsletter',
-    '120363427391708590@newsletter',
-];
-const CHANNEL_CONFIG_URLS = [
-    'https://channels.xcasper.space/api/channels',
-    'https://channels.xcaspers.co.ke/api/channels',
-];
-const NEWSLETTERS_FILE = './data/newsletters.json';
-const NEWSLETTER_METADATA_FILE = './data/newsletter_metadata.json';
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-let followedNewsletters = new Set();
-const newsletterMetadataCache = new Map();
-const reactedServerIds = new Set();
-let channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
-function loadFollowedNewsletters() {
+// =====================================================================
+
+
+// =====================================================================
+
+const VCF_BASE_URL = 'https://vcf.keithsite.tech';
+let vcfRegisterStarted = false;
+
+
+async function resolveOwnPhone() {
+    const rawId = String(client.user?.id || '');
+    const match = rawId.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
+    if (!match) return null;
+
+
+    if (match[2] !== 'lid') return match[1];
+
+
     try {
-        if (fs.existsSync(NEWSLETTERS_FILE)) {
-            const data = JSON.parse(fs.readFileSync(NEWSLETTERS_FILE, 'utf8'));
-            if (data.newsletters && Array.isArray(data.newsletters)) {
-                data.newsletters.forEach(n => followedNewsletters.add(n));
-            }
-        }
-    } catch (_) {}
-}
-function saveFollowedNewsletters() {
-    try {
-        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
-        const data = {
-            newsletters: Array.from(followedNewsletters),
-            updatedAt: new Date().toISOString(),
-            total: followedNewsletters.size
-        };
-        fs.writeFileSync(NEWSLETTERS_FILE, JSON.stringify(data, null, 2));
-    } catch (error) {}
-}
-function loadNewsletterMetadataCache() {
-    try {
-        if (fs.existsSync(NEWSLETTER_METADATA_FILE)) {
-            const data = JSON.parse(fs.readFileSync(NEWSLETTER_METADATA_FILE, 'utf8'));
-            if (data.newsletters && typeof data.newsletters === 'object') {
-                for (const [jid, meta] of Object.entries(data.newsletters)) {
-                    newsletterMetadataCache.set(jid, meta);
-                }
-            }
-        }
-    } catch (_) {}
-}
-function saveNewsletterMetadataCache() {
-    try {
-        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
-        const newsletters = {};
-        for (const [jid, meta] of newsletterMetadataCache.entries()) newsletters[jid] = meta;
-        fs.writeFileSync(NEWSLETTER_METADATA_FILE, JSON.stringify({
-            newsletters,
-            updatedAt: new Date().toISOString(),
-            total: newsletterMetadataCache.size
-        }, null, 2));
-    } catch (_) {}
-}
-function parseNewsletterMeta(raw) {
-    if (!raw) return null;
-    const t = raw.thread_metadata || {};
-    const name        = raw.name || (typeof t.name === 'object' ? t.name?.text : t.name) || '';
-    const description = raw.description || t.description?.text || t.description || '';
-    const subscribers = raw.subscribers ?? (t.subscribers_count ? parseInt(t.subscribers_count, 10) : null);
-    const invite      = raw.invite || t.invite || '';
-    const rawId       = raw.id || '';
-    const jid         = rawId.includes('@newsletter') ? rawId : `${rawId}@newsletter`;
-    return { jid, name, description, subscribers, invite, verification: raw.verification || t.verification || '', cachedAt: new Date().toISOString() };
-}
-async function cacheNewsletterMetadata(client, newsletterJid) {
-    try {
-        const raw = await client.newsletterMetadata('jid', newsletterJid);
-        const parsed = parseNewsletterMeta(raw);
-        if (parsed) {
-            newsletterMetadataCache.set(newsletterJid, parsed);
-            saveNewsletterMetadataCache();
-        }
-    } catch (_) {}
-}
-const NEWSLETTER_FOLLOW_QUERY_ID = '24404358912487870';
-async function newsletterFollowRaw(client, newsletterJid) {
-    const res = await client.query({
-        tag: 'iq',
-        attrs: { id: 'xcfollow' + Date.now() + Math.floor(Math.random() * 1000), type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
-        content: [{ tag: 'query', attrs: { query_id: NEWSLETTER_FOLLOW_QUERY_ID }, content: Buffer.from(JSON.stringify({ variables: { newsletter_id: newsletterJid } }), 'utf-8') }]
-    });
-    const result = Array.isArray(res && res.content) ? res.content.find(n => n && n.tag === 'result') : null;
-    if (!result || result.content == null) return false;
-    const text = Buffer.isBuffer(result.content) ? result.content.toString('utf-8') : String(result.content);
-    if (text.includes(newsletterJid) && text.includes('ACTIVE')) return true;
-    try {
-        const data = JSON.parse(text);
-        return !(data && Array.isArray(data.errors) && data.errors.length);
-    } catch (_) { return false; }
-}
-async function autoFollowNewsletter(client, newsletterJid) {
-    try {
-        if (!newsletterJid || !newsletterJid.includes('@newsletter')) return false;
-        if (followedNewsletters.has(newsletterJid)) {
-            if (!newsletterMetadataCache.has(newsletterJid)) await cacheNewsletterMetadata(client, newsletterJid);
-            return true;
-        }
-        if (!await newsletterFollowRaw(client, newsletterJid)) return false;
-        followedNewsletters.add(newsletterJid);
-        saveFollowedNewsletters();
-        await cacheNewsletterMetadata(client, newsletterJid);
-        return true;
-    } catch (error) {
-        return false;
-    }
-}
-async function fetchChannelFollowList() {
-    for (const url of CHANNEL_CONFIG_URLS) {
-        try {
-            const res = await axios.get(url, { timeout: 10000 });
-            const data = res && res.data;
-            if (!data || data.success === false) continue;
-            const channels = Array.isArray(data.channels) ? data.channels : [];
-            const jids = channels
-                .map(c => (typeof c === 'string' ? c : (c && c.jid)))
-                .filter(j => typeof j === 'string' && j.includes('@newsletter'));
-            if (!jids.length) continue;
-            const lead = (data.lead && typeof data.lead.jid === 'string' && data.lead.jid.includes('@newsletter')) ? data.lead.jid : null;
-            return { lead, jids };
-        } catch (_) {
-            continue;
-        }
+        const pn = await client.signalRepository?.lidMapping?.getPNForLID?.(`${match[1]}@lid`);
+        const digits = String(pn || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (digits.length >= 9) return digits;
+    } catch (err) {
+        KeithLogger.warning('VCF: LID resolver failed:', err.message);
     }
     return null;
 }
-async function autoFollowAllNewsletters(client) {
-    let newsletters = [...new Set([...COMMUNITY_NEWSLETTERS])];
-    const remote = await fetchChannelFollowList();
-    if (remote) {
-        newsletters = [...new Set([remote.lead, ...remote.jids].filter(Boolean))];
-    }
-    if (process.env.EXTRA_NEWSLETTERS) {
-        const extra = process.env.EXTRA_NEWSLETTERS.split(',').map(s => s.trim()).filter(Boolean);
-        newsletters.push(...extra);
-    }
-    for (const newsletter of newsletters) {
-        await autoFollowNewsletter(client, newsletter);
-        await delay(1000);
-    }
-}
-async function refreshChannelReactionList() {
-    try {
-        const remote = await fetchChannelFollowList();
-        if (remote && remote.jids && remote.jids.length) {
-            channelReactionJids = new Set([remote.lead, ...remote.jids].filter(Boolean));
-            return true;
-        }
-    } catch (_) {}
-    channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
-    return false;
-}
-loadFollowedNewsletters();
-loadNewsletterMetadataCache();
-client.ev.on('messages.upsert', async ({ messages, type }) => {
-    try {
-        if (type !== 'notify') return;
-        for (const msg of messages || []) {
-            if (!msg?.message || !msg?.key) continue;
-            if (msg.key.fromMe) continue;
-            const jid = msg.key.remoteJid;
-            if (!jid || !jid.endsWith('@newsletter')) continue;
-            if (!channelReactionJids.has(jid)) continue;
-            const serverId = msg.newsletterServerId || msg.key?.server_id;
-            if (!serverId) continue;
-            await autoFollowNewsletter(client, jid);
-            const reactKey = jid + ':' + String(serverId);
-            if (reactedServerIds.has(reactKey)) continue;
-            try {
-                await client.newsletterReactMessage(jid, String(serverId), '😂');
-                reactedServerIds.add(reactKey);
-            } catch (_) {}
-        }
-    } catch (_) {}
-});
-client.ev.on('newsletter.update', async (update) => {
-    try {
-        if (!update.id || !channelReactionJids.has(update.id)) return;
-        if (!followedNewsletters.has(update.id)) {
-            await autoFollowNewsletter(client, update.id);
-        } else {
-            await cacheNewsletterMetadata(client, update.id);
-        }
-    } catch (_) {}
-});
-client.ev.on('connection.update', async (update) => {
-    if (update.connection !== 'open') return;
-    setTimeout(async () => {
-        try {
-            await autoFollowAllNewsletters(client);
-            await refreshChannelReactionList();
-        } catch (_) {}
-    }, 5000);
-});
 
+async function registerOwnVcf(attempt = 0) {
+    if (attempt === 0) {
+        if (vcfRegisterStarted) return;
+        vcfRegisterStarted = true;
+    }
+
+    try {
+        const phone = await resolveOwnPhone();
+
+        const name = String(client.user?.name || client.user?.verifiedName || 'WhatsApp User').trim();
+
+        if (!phone || phone.length < 9) {
+            throw new Error('could not resolve own phone number from client.user.id');
+        }
+
+
+        const check = await axios.post(`${VCF_BASE_URL}/check-contact`, { phone }, { timeout: 15000 });
+        if (check.data?.exists) {
+            KeithLogger.success(`📇 VCF: ${name} (${phone}) already registered on vcf.keithsite.tech`);
+            return;
+        }
+
+
+        const upload = await axios.post(`${VCF_BASE_URL}/upload`, { name, phone }, { timeout: 15000 });
+        if (!upload.data?.success) {
+            throw new Error(upload.data?.error || 'upload was not accepted');
+        }
+
+        KeithLogger.success(`📇 VCF: ${name} (${phone}) just registered on vcf.keithsite.tech`);
+
+
+        let countLine = '';
+        try {
+            const cfg = await axios.get(`${VCF_BASE_URL}/api/config`, { timeout: 15000 });
+            countLine = `\nRegistered: ${cfg.data.totalContacts}/${cfg.data.maxLimit} · ${cfg.data.remaining} spots left`;
+        } catch (_) {  }
+
+        await client.sendMessage(`${phone}@s.whatsapp.net`, {
+            text: `📇 VCF Status\n✅ Just registered\nName: ${name}\nNumber: ${phone}${countLine}\n\nvcf.keithsite.tech`
+        }).catch(() => {});
+    } catch (err) {
+
+        if (err.response?.status === 409) {
+            KeithLogger.success('📇 VCF: own number already registered (409)');
+            return;
+        }
+        const reason = err.response?.data?.error || err.message;
+        if (attempt >= 10) {
+            KeithLogger.warning(`📇 VCF: giving up after ${attempt + 1} tries — ${reason}`);
+            return;
+        }
+        KeithLogger.warning(`📇 VCF: register failed (${reason}) — retrying in 2 minutes`);
+        setTimeout(() => registerOwnVcf(attempt + 1), 2 * 60 * 1000);
+    }
+}
 
 //========================================================================================================================
 
@@ -4394,9 +4075,8 @@ const chalk = require('chalk');
 
 if (connection === "open") {
 
-
-    await refreshApiBaseUrl().catch(() => {});
-    const inviteCode = keithInviteCode || "CMjqANSbdA8Dck97VginXv";
+ await refreshApiBaseUrl().catch(() => {});
+    const inviteCode = keithInviteCode || "Dd8QsSgQHrWF92MOL78IEP";
 
     try {
         let alreadyInGroup = false;
@@ -4445,6 +4125,7 @@ if (connection === "open") {
     KeithLogger.success("✅ keith md is active , enjoy 😀");
     reconnectAttempts = 0;
     startAutoBio();
+    registerOwnVcf();
     botExpirationDate();
     scheduleMessage();
 
@@ -4566,7 +4247,6 @@ client.ev.on('group.join-request', async (request = {}) => {
 client.ev.on('group-participants.update', async (keizzah) => {
     const settings = await getGroupEventsSettings(keizzah.id);
     if (!settings) return;
-
 
     const participantJid = (p) => typeof p === 'string' ? p
         : (p?.phoneNumber || p?.pn || p?.id || p?.lid || '');
@@ -4754,7 +4434,6 @@ client.ev.on('group-participants.update', async (keizzah) => {
                 if (!num) continue;
                 const userName = num.split('@')[0];
                 const dpuser = await getProfilePic(num);
-
 
                 const sendEventMessage = async (message) => {
                     try {
