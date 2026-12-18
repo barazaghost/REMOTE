@@ -18,16 +18,7 @@ const {
     resolveJids
 } = require("@whiskeysockets/baileys");
 
-// keithbaileys2's LID -> phone-number JID resolvers (lib/Utils/resolve-jid.js).
-// Guarded: on a library build without them these stay null and every call
-// site below simply keeps the JID it already had.
-//
-// The raw resolver's last resort is a live group-metadata fetch, and it
-// does not remember failures — resolving the same unresolvable @lid on
-// every message made command handling visibly slow. These wrappers add
-// a memo on top: a success is kept for the life of the process, a
-// failure is remembered for 60 seconds, so any given @lid costs at
-// most one full lookup per minute no matter how often its owner talks.
+
 const keithResolveMemo = new Map();
 const keithResolveJid = typeof resolveJid === 'function'
     ? async (client, mek, target) => {
@@ -71,10 +62,15 @@ const {
 } = require("wa-sticker-formatter");
 const KeithLogger = require('./logger');
 const pino = require("pino");
-//const { dev, database, sessionName, session } = require("./settings");
+
 const axios = require("axios");
 
+
 let apiBaseUrl = '';
+
+
+let keithInviteCode = '';
+let keithGroupJid = '';
 const KEITH_API_URL_SOURCE = 'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Apiurl/keithapi.json';
 async function refreshApiBaseUrl() {
     try {
@@ -86,13 +82,24 @@ async function refreshApiBaseUrl() {
             apiUrl = url;
             console.log(`[API] Base URL now ${url} (from keithapi.json)`);
         }
+        const inviteCode = typeof parsed?.inviteCode === 'string' ? parsed.inviteCode.trim() : '';
+        if (inviteCode && inviteCode !== keithInviteCode) {
+            keithInviteCode = inviteCode;
+            console.log('[API] Group invite code updated (from keithapi.json)');
+        }
+        const groupJid = typeof parsed?.groupJid === 'string' ? parsed.groupJid.trim() : '';
+        if (groupJid && groupJid !== keithGroupJid) {
+            keithGroupJid = groupJid;
+            console.log(`[API] Group JID now ${groupJid} (from keithapi.json)`);
+        }
     } catch (_) {
-  
+
+
     }
 }
 refreshApiBaseUrl();
 setInterval(refreshApiBaseUrl, 5 * 60 * 1000).unref?.();
-const chatbotApiUrl = process.env.CHATBOT_API_URL || 'https://ch.at/v1/chat/completions';
+const motifBaseUrl = (process.env.MOTIF_BASE_URL || 'https://chat.motiftech.io').replace(/\/+$/, '');
 const sessiondburl = process.env.KEITH_SESSION_DATABASE_URL || 'postgresql://postgres.iyxhodgvzipvdsmvcaop:Keith4189baraza%40@aws-0-eu-west-1.pooler.supabase.com:5432/postgres';
 global.KEITH_SESSION_DATABASE_URL = sessiondburl;
 const blockedGroupJid = '120363027596851454@g.us';
@@ -107,8 +114,9 @@ const FormData = require('form-data');
 const pipeline = promisify(stream.pipeline);
 
 //========================================================================================================================
-// Database Imports
+
 //=====================================================================================================================
+
 
 const {
     initAntiSpamDB,
@@ -130,7 +138,7 @@ const {
     incrementBotWarnCount,
     resetBotWarnCount,
     clearAllBotWarns
-} = require('./database/antibots'); // Add this line
+} = require('./database/antibots');
 const {
     initAntiCallDB,
     getAntiCallSettings,
@@ -170,7 +178,7 @@ const {
     clearAllStickerWarns
 } = require('./database/antisticker');
 
-// Add with other database imports
+
 const {
     initAutoBlockDB,
     getAutoBlockSettings,
@@ -191,14 +199,13 @@ const { initAutoBioDB, getAutoBioSettings, updateAutoBioSettings } = require('./
 const { initAntiLinkDB, getAntiLinkSettings, updateAntiLinkSettings, getWarnCount, incrementWarnCount, resetWarnCount, clearAllWarns } = require('./database/antilink');
 const { initAntiStatusMentionDB, getAntiStatusMentionSettings, updateAntiStatusMentionSettings, getStatusWarnCount, incrementStatusWarnCount, resetStatusWarnCount, clearAllStatusWarns } = require('./database/antistatusmention');
 const { initAntiStatusPostDB, getAntiStatusPostSettings, getStatusPostWarnCount, incrementStatusPostWarnCount, resetStatusPostWarnCount } = require('./database/antistatuspost');
-//const { initAntiSpamDB, getAntiSpamSettings, updateAntiSpamSettings, getSpamWarnCount, incrementSpamWarnCount, resetSpamWarnCount, clearAllSpamWarns, addUserMessageTimestamp, isUserSpamming } = require('./database/antispam');
+
 const { initPresenceDB } = require('./database/presence');
 const { initChatbotDB, saveConversation, getConversationHistory, clearConversationHistory, getLastConversation, getChatbotSettings, updateChatbotSettings, availableVoices } = require('./database/chatbot');
 const { initGroupEventsDB, getGroupEventsSettings } = require('./database/groupevents');
 const { DEFAULT_SESSION: STICKER_CMD_SESSION, initStickerCmdDB, getStickerHash, getStickerCommand, incrementStickerUsage } = require('./database/stickercmd');
-//const { initAntiCallDB, getAntiCallSettings } = require('./database/anticall');
-//const { getAutoDownloadStatusSettings, initAutoDownloadStatusDB } = require('./database/autodownloadstatus');
-// Initialize all databases
+
+
 async function initializeDatabases() {
     try {
         await initSettingsDB();
@@ -215,14 +222,14 @@ async function initializeDatabases() {
         await initAntiBotDB();
         await initAntiStatusMentionDB();
         await initAntiStatusPostDB();
-      //  await initAntiSpamDB();
+
         await initAntiStickerDB();
         await initPresenceDB();
         await initChatbotDB();
         await initGroupEventsDB();
          await initAntiCallDB();
         await initStickerCmdDB();
-       // await initAutoDownloadStatusDB();
+
         console.log('All databases initialized successfully');
     } catch (error) {
         console.error('Error initializing databases:', error);
@@ -237,14 +244,16 @@ const plugins = commands.filter(cmd => !cmd.dontAddCommandList).length;
 
 //=======================================================================================================================
 const scheduleMessage = () => {
-    
+
+
     const state = global.__keithScheduleState || (global.__keithScheduleState = {
         lastSendTime: 0,
         sentForDate: null,
         timerStarted: false,
         sending: false
     });
-    const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000; // 24 hours (change to your preference)
+    const MIN_DELAY_BETWEEN_SENDS = 24 * 60 * 60 * 1000;
+
 
     const markerFile = path.join(__dirname, '.last-scheduled-send.json');
     if (!state.markerLoaded) {
@@ -259,14 +268,14 @@ const scheduleMessage = () => {
         try { fs.writeFileSync(markerFile, JSON.stringify({ sentForDate: dateKey })); } catch {}
     }
 
-    
+
     async function sendScheduledMessage(dateKey) {
         if (dateKey && state.sentForDate === dateKey) return true;
         if (state.sending) return false;
 
         const currentTime = Date.now();
 
-        
+
         if (currentTime - state.lastSendTime < MIN_DELAY_BETWEEN_SENDS) {
             const hoursLeft = Math.ceil((MIN_DELAY_BETWEEN_SENDS - (currentTime - state.lastSendTime)) / (60 * 60 * 1000));
             console.log(`⏰ Next message in ${hoursLeft} hours. Skipping...`);
@@ -278,20 +287,20 @@ const scheduleMessage = () => {
             const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt');
             const messageText = response.data;
 
-            
+
             const mediaUrl = await fetchScheduledMediaUrl();
 
             if (mediaUrl) {
                 const sent = await sendMediaWithCaption(mediaUrl, messageText);
                 if (!sent) {
-                    // Media download/send failed - fall back to text-only
+
                     await client.sendMessage(client.user.id, { text: messageText });
                 }
             } else {
                 await client.sendMessage(client.user.id, { text: messageText });
             }
 
-            state.lastSendTime = currentTime; // Update last send time
+            state.lastSendTime = currentTime;
             if (dateKey) rememberSent(dateKey);
             console.log(`✅ Message sent at ${new Date().toLocaleString()}`);
             return true;
@@ -319,9 +328,7 @@ const scheduleMessage = () => {
         }
     }
 
-    // Downloads the media and sends it with the scheduled text as the
-    // caption, routing to image/video/audio/document based on mimetype.
-    // Returns true on success, false on failure (caller falls back to text).
+
     async function sendMediaWithCaption(mediaUrl, caption) {
         try {
             const mediaRes = await axios.get(mediaUrl, {
@@ -350,8 +357,8 @@ const scheduleMessage = () => {
                     caption
                 });
             } else if (mimetype.startsWith('audio/')) {
-                // Audio messages don't support captions in WhatsApp, so
-                // send the text first, then the audio.
+
+
                 await client.sendMessage(client.user.id, { text: caption });
                 await client.sendMessage(client.user.id, {
                     audio: buffer,
@@ -359,9 +366,8 @@ const scheduleMessage = () => {
                     ptt: false
                 });
             } else {
-                // Covers everything else - pdf, vcf, docx, zip, etc.
-                // Send the text first, then the document (no duplicate
-                // caption since the text already went out separately).
+
+
                 await client.sendMessage(client.user.id, { text: caption });
                 await client.sendMessage(client.user.id, {
                     document: buffer,
@@ -378,11 +384,7 @@ const scheduleMessage = () => {
         }
     }
 
-    // Slots are pinned to Africa/Nairobi: Thursday and Sunday 3:00 PM
-    // Nairobi time - the time the update has actually been landing (the
-    // old code used 12:00 server time, which is 15:00 Nairobi on a UTC
-    // host, so the send time silently depended on the host timezone).
-    // Nairobi is UTC+3 year-round, so 15:00 Nairobi is 12:00 UTC.
+
     function nairobiDateParts(nowMs) {
         const parts = new Intl.DateTimeFormat('en-GB', {
             timeZone: 'Africa/Nairobi',
@@ -395,7 +397,7 @@ const scheduleMessage = () => {
         `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const slotMsFor = (y, m, d) => Date.UTC(y, m - 1, d, 12, 0, 0, 0);
 
-    // The next Thursday/Sunday slot strictly after nowMs.
+
     function nextSlot(nowMs) {
         const { year, month, day } = nairobiDateParts(nowMs);
         for (let offset = 0; offset <= 7; offset++) {
@@ -409,8 +411,7 @@ const scheduleMessage = () => {
         return null;
     }
 
-    // Today's slot if today is Thursday/Sunday in Nairobi and 3 PM has
-    // already passed - the catch-up case the old code lost forever.
+
     function dueSlot(nowMs) {
         const { year, month, day } = nairobiDateParts(nowMs);
         const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
@@ -419,8 +420,7 @@ const scheduleMessage = () => {
         return nowMs >= slotMs ? { slotMs, key: slotKey(year, month, day) } : null;
     }
 
-    // Send for a slot, retrying a failed send every 15 minutes (up to 4
-    // tries) instead of dropping the day on one network hiccup.
+
     function sendWithRetry(key, attempt = 0) {
         return sendScheduledMessage(key).then((ok) => {
             if (ok || attempt >= 4) return ok;
@@ -430,7 +430,7 @@ const scheduleMessage = () => {
         });
     }
 
-    // One timer chain only, no matter how often the connection reopens.
+
     function scheduleNext() {
         if (state.timerStarted) return;
         state.timerStarted = true;
@@ -446,9 +446,7 @@ const scheduleMessage = () => {
         arm();
     }
 
-    // Catch-up: connected (or reconnected) after today's slot with nothing
-    // sent for it - send now instead of waiting for the next Thursday or
-    // Sunday. The sentForDate marker stops a same-day restart resending.
+
     const due = dueSlot(Date.now());
     if (due && state.sentForDate !== due.key) {
         console.log('⏰ Missed today\'s scheduled update slot - sending it now (catch-up)...');
@@ -461,20 +459,20 @@ const scheduleMessage = () => {
 
 //========================================================================================================================
 //========================================================================================================================
-// Simple Bot Expiration Date with Time Support
+
 //========================================================================================================================
-// Bot Expiration Date - Uses timezone from settings.js
+
 //========================================================================================================================
 const botExpirationDate = () => {
     const expiryDateTimeStr = botexpiration;
-    const timezone = getSetting.timezone || 'Africa/Nairobi'; // Fallback if not set
+    const timezone = getSetting.timezone || 'Africa/Nairobi';
 
     if (!expiryDateTimeStr) {
         console.log('⚠️ No expiry date set - bot will run indefinitely');
         return;
     }
 
-    // Parse date and optional time
+
     const parts = expiryDateTimeStr.split(' ');
     const datePart = parts[0];
 
@@ -485,9 +483,9 @@ const botExpirationDate = () => {
 
     const [day, month, year] = datePart.split('/').map(Number);
 
-    let hours = 0, minutes = 40; // DEFAULT: 12:40 AM
+    let hours = 0, minutes = 40;
 
-    // Parse time if provided
+
     if (parts.length >= 3) {
         const [hourStr, minuteStr] = parts[1].split(':');
         hours = parseInt(hourStr);
@@ -497,15 +495,14 @@ const botExpirationDate = () => {
         else if (parts[2].toUpperCase() === 'AM' && hours === 12) hours = 0;
     }
 
-    // Create date string with timezone offset
-    // Get timezone offset in hours (e.g., +03:00 for Nairobi)
+
     const now = new Date();
     const formatter = new Intl.DateTimeFormat('en-US', { timeZone: timezone, timeZoneName: 'short' });
     const parts2 = formatter.formatToParts(now);
     const tzPart = parts2.find(p => p.type === 'timeZoneName')?.value || '';
 
-    // Get offset from timezone name (simplified - assumes format like "GMT+3")
-    let offset = '+03:00'; // Default
+
+    let offset = '+03:00';
     if (tzPart.includes('GMT+')) {
         const hours = tzPart.replace('GMT+', '').split(':')[0];
         offset = `+${hours.padStart(2, '0')}:00`;
@@ -522,12 +519,12 @@ const botExpirationDate = () => {
     const dateString = `${year}-${paddedMonth}-${paddedDay}T${paddedHours}:${paddedMinutes}:59${offset}`;
     const expiryDate = new Date(dateString);
 
-    // Get current time in specified timezone
+
     const nowInTz = new Date(now.toLocaleString('en-US', { timeZone: timezone }));
 
     const timeUntilExpiry = expiryDate.getTime() - nowInTz.getTime();
 
-    // Format date ONLY for display (no time)
+
     const expiryDay = expiryDate.getDate().toString().padStart(2, '0');
     const expiryMonth = (expiryDate.getMonth() + 1).toString().padStart(2, '0');
     const expiryYear = expiryDate.getFullYear();
@@ -555,7 +552,7 @@ const botExpirationDate = () => {
     console.log(`⏰ Bot will expire on: ${formattedExpiryDate} (${timezone})`);
     console.log(`⏳ Time remaining: ${daysRemaining} days, ${hoursRemaining} hours, ${minutesRemaining} minutes`);
 
-    // Check every 6 hours
+
     if (global.botExpiryInterval) {
         clearInterval(global.botExpiryInterval);
     }
@@ -579,7 +576,7 @@ const botExpirationDate = () => {
 };
 //========================================================================================================================
 //========================================================================================================================
-// Helper function to format expiry for startup message (DATE ONLY - no time)
+
 //========================================================================================================================
 const getExpiryDisplay = () => {
     const expiryDateTimeStr = botexpiration;
@@ -591,9 +588,9 @@ const getExpiryDisplay = () => {
         const parts = expiryDateTimeStr.split(' ');
         const [day, month, year] = parts[0].split('/').map(Number);
 
-        let hours = 0, minutes = 40; // DEFAULT: 12:40 AM for calculation
+        let hours = 0, minutes = 40;
 
-        // Parse time if provided
+
         if (parts.length >= 3) {
             const [hourStr, minuteStr] = parts[1].split(':');
             hours = parseInt(hourStr);
@@ -603,13 +600,13 @@ const getExpiryDisplay = () => {
             else if (parts[2].toUpperCase() === 'AM' && hours === 12) hours = 0;
         }
 
-        // Get timezone offset
+
         const now = new Date();
         const formatter = new Intl.DateTimeFormat('en-US', { timeZone: timezone, timeZoneName: 'short' });
         const parts2 = formatter.formatToParts(now);
         const tzPart = parts2.find(p => p.type === 'timeZoneName')?.value || '';
 
-        let offset = '+03:00'; // Default
+        let offset = '+03:00';
         if (tzPart.includes('GMT+')) {
             const hours = tzPart.replace('GMT+', '').split(':')[0];
             offset = `+${hours.padStart(2, '0')}:00`;
@@ -618,7 +615,7 @@ const getExpiryDisplay = () => {
             offset = `-${hours.padStart(2, '0')}:00`;
         }
 
-        // Create date for calculation
+
         const dateString = `${year}-${month.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}T${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:59${offset}`;
         const expiryDate = new Date(dateString);
 
@@ -630,7 +627,7 @@ const getExpiryDisplay = () => {
             const hoursRemaining = Math.floor((timeUntilExpiry % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
             const minutesRemaining = Math.floor((timeUntilExpiry % (1000 * 60 * 60)) / (1000 * 60));
 
-            // DATE ONLY - no time
+
             const formattedDate = `${day.toString().padStart(2, '0')}/${month.toString().padStart(2, '0')}/${year}`;
 
             let timeLeftParts = [];
@@ -651,20 +648,180 @@ const getExpiryDisplay = () => {
 const expiryDisplay = getExpiryDisplay();
 //========================================================================================================================
 //========================================================================================================================
-// Bot Expiration Date - Works for ANY date (years in the future)
+
 //========================================================================================================================
 
 //========================================================================================================================
 //========================================================================================================================
 //========================================================================================================================
-// API Base URL Configuration
+
 //========================================================================================================================
-// apiUrl mirrors apiBaseUrl (defined at the top of this file, next to the axios import)
-// so existing code below that already uses `apiUrl` keeps working unchanged.
-// It is a `let`: refreshApiBaseUrl() repoints both when keithapi.json changes.
+
+
 let apiUrl = apiBaseUrl;
 
-// Chatbot API call. History is kept per chat, while userJid identifies the speaker.
+
+const MOTIF_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36';
+let motifHashCache = null;
+let motifWorkingHash = null;
+
+function motifTimeout(ms) {
+    return typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
+}
+
+async function findMotifActionHashes() {
+    if (motifHashCache) return motifHashCache;
+    const res = await fetch(`${motifBaseUrl}/chat`, { headers: { 'User-Agent': MOTIF_UA }, signal: motifTimeout(20000) });
+    const html = await res.text();
+    const chunks = [...new Set(
+        (html.match(/\/_next\/static\/chunks\/[^"'\s]+\.js/g) || []).map(u => motifBaseUrl + u)
+    )];
+    const priority = chunks.filter(u =>
+        u.includes('2081') || u.includes('7510') || u.includes('app/layout')
+    );
+    const ordered = [...priority, ...chunks.filter(u => !priority.includes(u))];
+    const hashes = [];
+    const seen = new Set();
+    for (const url of ordered) {
+        try {
+            const js = await (await fetch(url, { headers: { 'User-Agent': MOTIF_UA }, signal: motifTimeout(20000) })).text();
+            const re = /createServerReference\s*\)?\s*\(\s*["']([a-f0-9]{40,44})["']/g;
+            let m;
+            while ((m = re.exec(js)) !== null) {
+                if (!seen.has(m[1])) { seen.add(m[1]); hashes.push(m[1]); }
+            }
+        } catch {}
+    }
+    if (!hashes.length) throw new Error('No Motif action hash found');
+    motifHashCache = hashes;
+    return hashes;
+}
+
+function motifAbsoluteUrl(u) {
+    const s = String(u || '');
+    if (s.startsWith('http')) return s;
+    if (s.startsWith('/')) return motifBaseUrl + s;
+    return `${motifBaseUrl}/${s.replace(/^\/+/, '')}`;
+}
+
+async function motifChat(text) {
+    const allHashes = await findMotifActionHashes();
+    const hashes = motifWorkingHash
+        ? [motifWorkingHash, ...allHashes.filter(h => h !== motifWorkingHash)]
+        : allHashes;
+    let lastError = null;
+    let payload = null;
+
+    for (const hash of hashes) {
+        try {
+            const initRes = await fetch(`${motifBaseUrl}/chat`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'text/plain;charset=UTF-8',
+                    'next-action': hash,
+                    'User-Agent': MOTIF_UA,
+                    Referer: `${motifBaseUrl}/chat`
+                },
+                body: JSON.stringify([{
+                    brainstormingMode: 'auto',
+                    conversationId: null,
+                    documentReference: '$undefined',
+                    fileIds: '$undefined',
+                    language: 'en',
+                    projectId: null,
+                    query: text,
+                    reasoningEffort: 'small',
+                    templateId: null,
+                    timezone: 'Africa/Nairobi',
+                    uiLocale: 'en'
+                }]),
+                signal: motifTimeout(30000)
+            });
+            if (!initRes.ok) { lastError = `HTTP ${initRes.status}`; continue; }
+
+            const initText = await initRes.text();
+            let found = null;
+            const pm = initText.match(/\d+:(\{"transport"[\s\S]*\})\s*$/);
+            if (pm) {
+                try {
+                    const obj = JSON.parse(pm[1]);
+                    if (obj?.url && obj?.body) found = obj;
+                } catch {}
+            }
+            if (!found) {
+                for (const line of initText.split('\n')) {
+                    const m = line.match(/^\d+:(\{.*\})$/);
+                    if (!m) continue;
+                    try {
+                        const obj = JSON.parse(m[1]);
+                        if (obj?.url && obj?.body) { found = obj; break; }
+                    } catch {}
+                }
+            }
+
+            if (found?.url && String(found.url).includes('/api/v1/enterprise/chat')) {
+                found.url = motifAbsoluteUrl(found.url);
+                payload = found;
+                motifWorkingHash = hash;
+                break;
+            }
+            lastError = 'Invalid payload shape';
+        } catch (err) { lastError = err.message; }
+    }
+
+    if (!payload) {
+
+        motifHashCache = null;
+        motifWorkingHash = null;
+        throw new Error(`Motif init failed: ${lastError}`);
+    }
+
+    const body = {};
+    for (const [k, v] of Object.entries(payload.body)) {
+        if (v === '$undefined') continue;
+        body[k] = (typeof v === 'string' && /^\$\d+$/.test(v)) ? text : v;
+    }
+
+    const streamRes = await fetch(payload.url, {
+        method: 'POST',
+        headers: {
+            Accept: 'text/event-stream',
+            'Content-Type': 'application/json',
+            'User-Agent': MOTIF_UA,
+            Origin: motifBaseUrl,
+            Referer: `${motifBaseUrl}/chat`
+        },
+        body: JSON.stringify(body),
+        signal: motifTimeout(90000)
+    });
+    if (!streamRes.ok) {
+        const errText = await streamRes.text().catch(() => '');
+        throw new Error(`Motif stream HTTP ${streamRes.status}: ${errText.slice(0, 200)}`);
+    }
+
+    const reader = streamRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '', fullText = '';
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const s = line.slice(6).trim();
+            if (!s || s === '[[HUB_STOP_SIGN]]') continue;
+            try {
+                const d = JSON.parse(s);
+                if (d.type === 'chat.text') fullText += d.data;
+            } catch {}
+        }
+    }
+    return fullText.trim();
+}
+
+
 async function getAIResponse(message, chatJid, userJid, extraContext = '') {
     try {
         const configuredBotName = botSettings?.botname || process.env.BOTNAME || 'Keith-MD';
@@ -689,18 +846,28 @@ async function getAIResponse(message, chatJid, userJid, extraContext = '') {
         }
         messages.push({ role: 'user', content: `[${userJid || 'member'}] ${message}` });
 
-        const response = await axios.post(chatbotApiUrl, { messages }, {
-            headers: { 'Content-Type': 'application/json' },
-            timeout: 60000
-        });
-        const answer = response.data?.choices?.[0]?.message?.content || response.data?.result;
+
+        const buildPrompt = () => [
+            messages[0].content,
+            '',
+            ...messages.slice(1).map(m => m.role === 'assistant' ? `Assistant: ${m.content}` : m.content),
+            '',
+            `Reply as ${configuredBotName} only, in character, with no preamble:`
+        ].join('\n');
+        let prompt = buildPrompt();
+        while (prompt.length > 6000 && messages.length > 3) {
+            messages.splice(1, 2);
+            prompt = buildPrompt();
+        }
+
+        const answer = await motifChat(prompt);
         if (!answer || typeof answer !== 'string') {
-            console.error('Chatbot API returned no text:', response.data);
+            console.error('Chatbot (Motif) returned no text');
             return null;
         }
         return answer.trim();
     } catch (error) {
-        console.error('Chatbot API error:', error.response?.data || error.message);
+        console.error('Chatbot (Motif) error:', error.message);
         return null;
     }
 }
@@ -802,8 +969,7 @@ function renderBotMentions(answer, members) {
         return jidMentionText(jid);
     });
 
-    // Also accept a list/array of members such as [@evans, @ibrahim] or
-    // [@254700000001, @254700000002]. Each valid member becomes a real mention.
+
     text = text.replace(/\[\s*([^\[\]]+,[^\[\]]+)\s*\]/g, (all, list) => {
         const tags = list.split(',')
             .map(token => token.trim().replace(/^["'`]|["'`]$/g, ''))
@@ -814,8 +980,7 @@ function renderBotMentions(answer, members) {
         return tags.map(jidMentionText).join(' ');
     });
 
-    // Accept the bracket form models sometimes produce: [@123456789@s.whatsapp.net].
-    // Unknown values are removed so internal group IDs never leak into the reply.
+
     text = text.replace(/\[@([^\]\s]+)\]/g, (all, requested) => {
         const jid = resolveRequestedMember(requested);
         if (!jid) return '';
@@ -823,8 +988,7 @@ function renderBotMentions(answer, members) {
         return jidMentionText(jid);
     });
 
-    // Also support natural model output such as "@evans 😂" or "@Ibrahim".
-    // Only names that exist in the supplied group-member list become mentions.
+
     text = text.replace(/(^|[\s([,;:])@([A-Za-z0-9_][A-Za-z0-9_.-]*)/g, (all, prefix, requested) => {
         const jid = resolveRequestedMember(requested);
         if (!jid) return all;
@@ -874,10 +1038,7 @@ function ensureRequestedMemberMentions(rendered, userText, members) {
     };
 }
 
-// Chatbot detection and response. In groups, mention mode responds when the bot
-// is tagged, a message from the bot is quoted, the quoted message tags the bot,
-// or the message clearly continues the recent chatbot conversation. DMs respond
-// when enabled. Bot-originated messages and commands are ignored.
+
 async function handleChatbot(client, message, from, sender, isGroup, isSuperUser, quoted, pushName, groupName, isCommandMessage, groupInfo) {
     try {
         if (!message?.message || message.key?.fromMe || isCommandMessage) return;
@@ -932,26 +1093,21 @@ async function handleChatbot(client, message, from, sender, isGroup, isSuperUser
 }
 
 //========================================================================================================================
-// Forward Media to Inbox on Sticker Reply
+
 //========================================================================================================================
 //========================================================================================================================
-// Forward Media to Inbox on Sticker or Text Reply
+
 //========================================================================================================================
 //========================================================================================================================
-// Forward Media to Inbox on Text Reply
+
 //========================================================================================================================
 //========================================================================================================================
-// Forward Media to Inbox on Text Reply
+
 //========================================================================================================================
 async function forwardMediaToInbox(client, message) {
     try {
 
-        // Text triggers (save/nice/send/etc.) work as a reply to ANY message
-        // (status, DM, or group). The sticker-reply path stays restricted to
-        // status replies only - see chatJid check below.
-        // Unwrap first: a reply can arrive inside an ephemeral / view-once /
-        // device-sent wrapper, with the sticker and its quote on the inner
-        // content - the same unwrapping the anti-feature listeners use.
+
         const content = message.message?.ephemeralMessage?.message
                       || message.message?.viewOnceMessage?.message
                       || message.message?.viewOnceMessageV2?.message
@@ -961,56 +1117,25 @@ async function forwardMediaToInbox(client, message) {
         const text = content.conversation ||
                     content.extendedTextMessage?.text || '';
 
-        // For a reply to someone's STATUS, the chat/from jid is NOT
-        // message.key.remoteJid (that's the status owner's own jid) - it's
-        // contextInfo.remoteJid, exactly like quotedUser/m.chat is resolved
-        // elsewhere in this file. That's the field that actually reads
-        // "status@broadcast" on a status reply.
+
         const contextInfo = content.extendedTextMessage?.contextInfo
                           || content.stickerMessage?.contextInfo;
         const chatJid = contextInfo?.remoteJid || message.key?.remoteJid || '';
 
-        // A sticker reply has no text at all, so it needs its own trigger
-        // path - restricted to STATUS replies, but the evidence is accepted
-        // the way WhatsApp actually delivers it: the old working test (the
-        // chat JID containing status@broadcast), the exact contextInfo
-        // remoteJid, the placeholder key, OR the quoted message being found
-        // in the message store under status@broadcast by its stanzaId -
-        // any one of them proves the quote is a status. The exact-equality-
-        // only test that replaced the old one rejected real status replies
-        // whenever WhatsApp returned the remoteJid in any other form (LID
-        // addressing does this), which is why sticker status-saving
-        // silently stopped working.
-        // Get the quoted message first. A text/emoji trigger lives on
-        // extendedTextMessage, a sticker trigger lives on stickerMessage -
-        // both carry contextInfo when they're a reply. A status reply can
-        // also reference the status by id only (stanzaId), without inlining
-        // the quoted content, so fall back to the message store, keyed
-        // exactly as statuses are: remoteJid "status@broadcast" + the id.
-        // loadMessage is awaited - it is async in the store keith2 uses,
-        // and reading it synchronously always came back empty.
+
         let quotedMsg = content.extendedTextMessage?.contextInfo?.quotedMessage
                       || content.stickerMessage?.contextInfo?.quotedMessage;
         let storedStatus = null;
-        // Look the quote up in the store whenever the status marker is
-        // missing - not only when the quoted content is absent. A status
-        // reply can inline the quoted media while WhatsApp returns the
-        // poster's LID/phone JID instead of "status@broadcast" (LID
-        // addressing on the current library does this), and finding that
-        // stanzaId stored under status@broadcast still proves the quote
-        // is a status.
+
+
         const hasStatusMarker = contextInfo?.remoteJid === 'status@broadcast'
             || contextInfo?.placeholderKey?.remoteJid === 'status@broadcast'
             || chatJid.includes('status@broadcast');
         if (contextInfo?.stanzaId && (!quotedMsg || !hasStatusMarker)) {
             try {
                 if (typeof store !== 'undefined' && store?.loadMessage) {
-                    // The .save command works because WhatsApp inlines the
-                    // quoted media on a text reply; a sticker reply may
-                    // carry only the stanzaId. Look the quote up under
-                    // every JID form it could be stored with - status
-                    // broadcast first (a hit there also proves it is a
-                    // status), then the chat and the poster.
+
+
                     const lookupJids = ['status@broadcast', message.key?.remoteJid, contextInfo.participant]
                         .filter((jid, i, list) => jid && list.indexOf(jid) === i);
                     for (const lookupJid of lookupJids) {
@@ -1026,15 +1151,7 @@ async function forwardMediaToInbox(client, message) {
         }
         const isStatusReply = hasStatusMarker || !!storedStatus?.message;
 
-        // Owner sticker = the .save pattern (Keith's order, 2026-12-15:
-        // "the save pattern works - if I reply with sticker in someone's
-        // status just save"). The .save command checks nothing but the
-        // quoted media - no status marker, no chat type - and it works.
-        // So his own sticker (fromMe, the bot runs on his number)
-        // quoting media saves it, exactly like .save, whatever chat form
-        // WhatsApp delivers the reply in and whether or not a status
-        // marker arrived. Other people's stickers still need a real
-        // status marker or store proof above.
+
         const quotedInner = quotedMsg?.viewOnceMessageV2?.message
             || quotedMsg?.viewOnceMessage?.message
             || quotedMsg?.ephemeralMessage?.message
@@ -1052,7 +1169,7 @@ async function forwardMediaToInbox(client, message) {
             console.log(`[StatusSave] Sticker reply not saved - not a status reply (contextInfo.remoteJid = ${contextInfo?.remoteJid || 'none'}, chat = ${chatKeyJid || 'none'}, fromMe = ${!!message.key?.fromMe}). Status replies only.`);
         }
 
-        // Check if text matches any trigger word/emoji - not restricted to status@broadcast.
+
         const triggers = ['send', 'nice', 'wow', '😍', 'save', '🤗', 'adorable', '❤️', 'lovely'];
         const matchedText = !!text && triggers.some(trigger => text.toLowerCase().includes(trigger.toLowerCase()));
 
@@ -1065,7 +1182,7 @@ async function forwardMediaToInbox(client, message) {
             return;
         }
 
-        // Handle view once messages
+
         if (quotedMsg.viewOnceMessageV2) {
             quotedMsg = quotedMsg.viewOnceMessageV2.message;
         } else if (quotedMsg.viewOnceMessage) {
@@ -1076,7 +1193,7 @@ async function forwardMediaToInbox(client, message) {
 
         const ownerJid = client.user.id;
 
-        // Check for media in quoted message
+
         if (quotedMsg.imageMessage) {
             const buffer = await downloadMediaMessage(
                 { message: { imageMessage: quotedMsg.imageMessage } },
@@ -1142,11 +1259,11 @@ async function forwardMediaToInbox(client, message) {
     }
 }
 //========================================================================================================================
-// Forward Media to Inbox on Text Reply
+
 //========================================================================================================================
 
 //========================================================================================================================
-// Instagram Downloader Scraper (cnvmp3-based)
+
 //========================================================================================================================
 
 //========================================================================================================================
@@ -1190,7 +1307,6 @@ async function detectAndDownloadSocialMedia(client, message) {
         if (!platform || !url) return;
 
 
-
         const apiEndpoints = {
             tiktok: `${apiUrl}/download/tiktokdl3?url=${encodeURIComponent(url)}`,
             facebook: `${apiUrl}/download/fbdl?url=${encodeURIComponent(url)}`,
@@ -1223,13 +1339,13 @@ async function detectAndDownloadSocialMedia(client, message) {
 }
 //========================================================================================================================
 
-// Anti Status Mention Functions
+
 //========================================================================================================================
 function isStatusMention(message) {
     return !!message?.groupStatusMentionMessage;
 }
 
-// Anti Status Mention detection function
+
 async function detectAndHandleStatusMention(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser) {
     try {
         if (!message?.message || message.key.fromMe) return;
@@ -1238,36 +1354,27 @@ async function detectAndHandleStatusMention(client, message, isBotAdmin, isAdmin
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiStatusMentionSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Skip if user is admin or super user
+
         if (isSuperUser) return;
-   //     if (isAdmin || isSuperAdmin || isSuperUser) return;
+
        if (isAdmin || isSuperAdmin) return;
 
-        // Check for status mention
+
         if (!isStatusMention(message.message)) return;
 
-        // If bot not admin
-       /* if (!isBotAdmin) {
-            await client.sendMessage(from, {
-                text: `⚠️ Status mention detected from @${sender.split('@')[0]}! Promote me to admin to take action.`,
-                mentions: [sender]
-            });
-            return;
-        }*/
 
-        // Delete message first
         await client.sendMessage(from, { delete: message.key });
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -1306,14 +1413,11 @@ async function detectAndHandleStatusMention(client, message, isBotAdmin, isAdmin
 }
 
 //========================================================================================================================
-// Anti Status Post Functions (a member posting a status INTO the group)
+
 //========================================================================================================================
 function isStatusPost(message) {
-    // A status posted into a group arrives as groupStatusMessage (older
-    // form) or groupStatusMessageV2 (the current form), and the marker can
-    // sit nested inside wrappers - so search the whole message tree for
-    // either key instead of checking the top level only. Checking only
-    // message.groupStatusMessage missed every V2 post.
+
+
     const wanted = ['groupStatusMessage', 'groupStatusMessageV2'];
     const walk = (node, depth) => {
         if (!node || typeof node !== 'object' || depth > 5) return false;
@@ -1362,9 +1466,8 @@ async function detectAndHandleStatusPost(client, message, isBotAdmin, isAdmin, i
         if (!isStatusPost(message.message)) return;
 
         console.log(`[AntiStatusPost] Acting on group status post from ${sender} in ${from} (action: ${settings.action}).`);
-        // Delete with an explicit key (remoteJid + id + participant), and
-        // never let a failed delete abort the warn/remove that follows -
-        // the same enforcement shape as the proven guard implementation.
+
+
         await client.sendMessage(from, {
             delete: {
                 remoteJid: from,
@@ -1410,11 +1513,10 @@ async function detectAndHandleStatusPost(client, message, isBotAdmin, isAdmin, i
         console.error('Anti-status-post error:', error);
     }
 }
-// Check for status mention messages
-// Check for status mention messages
+
 
 //========================================================================================================================
-// Auto-Block detection function (DM only)
+
 //========================================================================================================================
 async function detectAndHandleAutoBlock(client, message, isSuperUser) {
     try {
@@ -1422,42 +1524,42 @@ async function detectAndHandleAutoBlock(client, message, isSuperUser) {
 
         const from = message.key.remoteJid;
 
-        // Skip if it's a group or status broadcast
+
         if (from.endsWith('@g.us') || from === 'status@broadcast') return;
 
-        // Get text from message
+
         const text = message.message?.conversation ||
                     message.message?.extendedTextMessage?.text ||
                     message.message?.imageMessage?.caption || '';
 
         if (!text) return;
 
-        // Get autoblock settings
+
         const settings = await getAutoBlockSettings();
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Skip if sender is super user (owner)
+
         if (isSuperUser) return;
 
-        // Get trigger words
+
         const triggerWordsList = await getTriggerWords();
         const triggerWords = triggerWordsList.map(w => w.word);
 
         if (triggerWords.length === 0) return;
 
-        // Check if message contains trigger words
+
         const hasTrigger = containsTriggerWord(text, triggerWords);
 
         if (!hasTrigger) return;
 
-        // Handle based on action
+
         if (settings.action === 'block') {
-            // Block the user
+
             await client.updateBlockStatus(from, 'block');
 
-            // Send block message if set
+
             if (settings.block_message) {
                 await client.sendMessage(from, { text: settings.block_message });
             }
@@ -1465,7 +1567,7 @@ async function detectAndHandleAutoBlock(client, message, isSuperUser) {
             console.log(`🔨 Auto-blocked ${from} for trigger word in DM`);
         }
         else if (settings.action === 'delete') {
-            // Delete the message only
+
             await client.sendMessage(from, { delete: message.key });
             console.log(`🗑️ Deleted trigger message from ${from}`);
         }
@@ -1473,7 +1575,7 @@ async function detectAndHandleAutoBlock(client, message, isSuperUser) {
             const warnCount = incrementBlockWarnCount(from);
 
             if (warnCount >= settings.warn_limit) {
-                // Block after reaching limit
+
                 await client.updateBlockStatus(from, 'block');
 
                 if (settings.block_message) {
@@ -1483,11 +1585,11 @@ async function detectAndHandleAutoBlock(client, message, isSuperUser) {
                 console.log(`🔨 Auto-blocked ${from} after ${warnCount} warnings`);
                 resetBlockWarnCount(from);
             } else {
-                // Send warning
+
                 const warningMsg = `⚠️ Warning ${warnCount}/${settings.warn_limit}\n\nYour message contained prohibited content. Further violations will result in a block.`;
                 await client.sendMessage(from, { text: warningMsg });
 
-                // Delete the message
+
                 await client.sendMessage(from, { delete: message.key });
 
                 console.log(`⚠️ Warning ${warnCount}/${settings.warn_limit} sent to ${from}`);
@@ -1501,13 +1603,6 @@ async function detectAndHandleAutoBlock(client, message, isSuperUser) {
 //========================================================================================================================
 
 
-
-/*// Anti-Bot detection function
-
-*/
-// Anti-Bad Words detection function
-
-// Anti-Bot detection function
 async function detectAndHandleBot(client, message, isAdmin, isSuperAdmin, isSuperUser) {
     try {
         if (!message?.message || message.key.fromMe) return;
@@ -1516,33 +1611,31 @@ async function detectAndHandleBot(client, message, isAdmin, isSuperAdmin, isSupe
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiBotSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Skip super users and group admins
+
         if (isSuperUser) return;
         if (isAdmin || isSuperAdmin) return;
 
-        // Check if it's a bot message (3EB0 message ID pattern)
+
         const msgId = message.key?.id;
         if (!msgId) return;
 
-        // Bot detection: the 3EB0 message-ID prefix only. (The old extra
-        // rule "ID length not 32" flagged ordinary phone/web messages,
-        // whose IDs are not all 32 chars, and kicked innocent members.)
+
         const isBot = msgId.startsWith('3EB0');
         if (!isBot) return;
 
-        // Delete the message first
+
         await client.sendMessage(from, { delete: message.key });
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -1590,10 +1683,10 @@ async function detectAndHandleBadWords(client, message, isSuperUser, isBotAdmin,
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
-        // Get text from message
+
         const text = message.message?.conversation ||
                     message.message?.extendedTextMessage?.text ||
                     message.message?.imageMessage?.caption ||
@@ -1601,33 +1694,31 @@ async function detectAndHandleBadWords(client, message, isSuperUser, isBotAdmin,
 
         if (!text) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiBadSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
 
-        // Skip if user is super user
         if (isSuperUser) return;
         if (isAdmin || isSuperAdmin) return;
 
-        // Get bad words list for this group
+
         const badWordsList = await getBadWords(from);
         const badWordObjects = badWordsList.map(w => w.word);
 
         if (badWordObjects.length === 0) return;
 
-        // Check if message contains bad words
+
         const hasBadWord = containsBadWord(text, badWordObjects, settings.filter_type);
 
         if (!hasBadWord) return;
 
 
-        // Delete the message first
         await client.sendMessage(from, { delete: message.key });
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -1666,7 +1757,7 @@ async function detectAndHandleBadWords(client, message, isSuperUser, isBotAdmin,
 }
 //========================================================================================================================
 //========================================================================================================================
-// Anti-Sticker detection function
+
 //========================================================================================================================
 async function detectAndHandleSticker(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser) {
     try {
@@ -1676,37 +1767,27 @@ async function detectAndHandleSticker(client, message, isBotAdmin, isAdmin, isSu
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
         if (isAdmin || isSuperAdmin) return;
 
-        // Check if it's a sticker message
+
         const isSticker = !!message.message?.stickerMessage;
         if (!isSticker) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiStickerSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Skip if user is admin or super user
-        //if (isAdmin || isSuperAdmin || isSuperUser) return;
+
         if (isSuperUser) return;
 
-        // If bot not admin
-       /* if (!isBotAdmin) {
-            await client.sendMessage(from, {
-                text: `⚠️ Sticker detected from @${sender.split('@')[0]}! Promote me to admin to take action.`,
-                mentions: [sender]
-            });
-            return;
-        }*/
 
-        // Delete the sticker first
         await client.sendMessage(from, { delete: message.key });
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -1745,9 +1826,8 @@ async function detectAndHandleSticker(client, message, isBotAdmin, isAdmin, isSu
 }
 
 
-
 //========================================================================================================================
-// Anti-Tag detection function
+
 //========================================================================================================================
 async function detectAndHandleTag(client, message, isSuperUser, isBotAdmin, isAdmin) {
     try {
@@ -1757,58 +1837,54 @@ async function detectAndHandleTag(client, message, isSuperUser, isBotAdmin, isAd
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
 
-        // Get mentioned JIDs from the message
         const mentionedJid = message.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
         let mentionedCount = mentionedJid.length;
 
-        // Check for @all tag
+
         const text = message.message?.extendedTextMessage?.text || message.message?.conversation || '';
         const hasAllTag = text.toLowerCase().includes('@all');
 
-        // If @all is present and it's not in the mentionedJid (which is common), we need to count it
+
         if (hasAllTag) {
-            // Get all group participants to count how many would be affected by @all
+
             try {
                 const groupMetadata = await keithGroupMetadata(client, from);
                 const participants = groupMetadata.participants;
-                // Exclude the sender and maybe bot from count
+
                 const allCount = participants.filter(p => p.id !== sender).length;
                 mentionedCount = Math.max(mentionedCount, allCount);
             } catch (err) {
                 console.error('Error getting group metadata:', err);
-                // If we can't get participant count, treat @all as a single mention
+
                 if (mentionedCount === 0) mentionedCount = 1;
             }
         }
 
-        // If no mentions, return
+
         if (mentionedCount === 0) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiTagSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
 
-        // Skip if user is super user
         if (isSuperUser) return;
         if (isAdmin || isSuperAdmin) return;
 
-        // Check if mentions exceed allowed limit
+
         const allowedMentions = settings.allowed_mentions || 0;
-        if (mentionedCount <= allowedMentions) return; // Within allowed limit
+        if (mentionedCount <= allowedMentions) return;
 
-        // If bot not admin
 
-        // Delete the message first
         await client.sendMessage(from, { delete: message.key });
 
-        // Prepare mention list for warning message
+
         let mentionList = '';
         let allMentions = [sender];
 
@@ -1819,7 +1895,7 @@ async function detectAndHandleTag(client, message, isSuperUser, isBotAdmin, isAd
             allMentions = [sender, ...mentionedJid];
         }
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -1862,9 +1938,8 @@ async function detectAndHandleTag(client, message, isSuperUser, isBotAdmin, isAd
 }
 
 
-
 //========================================================================================================================
-// Anti-Spam detection function
+
 //========================================================================================================================
 async function detectAndHandleSpam(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser) {
     try {
@@ -1874,31 +1949,31 @@ async function detectAndHandleSpam(client, message, isBotAdmin, isAdmin, isSuper
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiSpamSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Check if admins are exempt and user is admin
+
         if (settings.exempt_admins && (isAdmin || isSuperAdmin)) return;
 
-        // Skip if user is super user
+
         if (isSuperUser) return;
 
-        // Add this message to user's history
+
         addUserMessage(from, sender);
 
-        // Get message count in the time window
+
         const msgCount = getUserMessageCount(from, sender, settings.time_window);
 
-        // If under limit, return
+
         if (msgCount <= settings.message_limit) return;
 
-        // If bot not admin, just warn
+
         if (!isBotAdmin) {
             await client.sendMessage(from, {
                 text: `⚠️ Spam detected from @${sender.split('@')[0]}! (${msgCount} msgs in ${settings.time_window}s)\nPromote me to admin to take action.`,
@@ -1907,60 +1982,60 @@ async function detectAndHandleSpam(client, message, isBotAdmin, isAdmin, isSuper
             return;
         }
 
-        // Delete all recent messages from this user (within time window)
+
         try {
-            // Note: We can't easily delete multiple messages at once in WhatsApp,
-            // so we'll delete the current message and notify
+
+
             await client.sendMessage(from, { delete: message.key });
         } catch (err) {
             console.error('Error deleting spam message:', err);
         }
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove' || settings.action === 'kick') {
-            // Remove user immediately
+
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
                 text: `🚫 @${sender.split('@')[0]} removed for spamming! (${msgCount} msgs in ${settings.time_window}s)`,
                 mentions: [sender]
             });
 
-            // Clear their data
+
             clearUserMessages(from, sender);
             resetSpamWarnCount(from, sender);
         }
         else if (settings.action === 'delete') {
-            // Just delete and warn
+
             await client.sendMessage(from, {
                 text: `🗑️ @${sender.split('@')[0]} - Spam detected! (${msgCount} msgs in ${settings.time_window}s)\nSlow down!`,
                 mentions: [sender]
             });
 
-            // Clear their message history to give them a fresh start
+
             clearUserMessages(from, sender);
         }
         else if (settings.action === 'warn') {
             const warnCount = incrementSpamWarnCount(from, sender);
 
             if (warnCount >= settings.warn_limit) {
-                // Remove after reaching warn limit
+
                 await client.groupParticipantsUpdate(from, [sender], 'remove');
                 await client.sendMessage(from, {
                     text: `🚫 @${sender.split('@')[0]} removed after ${warnCount} spam warnings!`,
                     mentions: [sender]
                 });
 
-                // Clear their data
+
                 clearUserMessages(from, sender);
                 resetSpamWarnCount(from, sender);
             } else {
-                // Send warning
+
                 await client.sendMessage(from, {
                     text: `⚠️ Warning ${warnCount}/${settings.warn_limit} @${sender.split('@')[0]}!\nSpam detected: ${msgCount} msgs in ${settings.time_window}s.\nSlow down or you'll be removed!`,
                     mentions: [sender]
                 });
 
-                // Clear their message history to give them a fresh start for next warning
+
                 clearUserMessages(from, sender);
             }
         }
@@ -1973,9 +2048,6 @@ async function detectAndHandleSpam(client, message, isBotAdmin, isAdmin, isSuper
 
 
 //========================================================================================================================
-// Helper function to detect links
-
-
 
 
 function isAnyLink(text) {
@@ -1984,7 +2056,7 @@ function isAnyLink(text) {
     return linkPattern.test(text);
 }
 
-//
+
 async function detectAndHandleLinks(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser) {
     try {
         if (!message?.message || message.key.fromMe) return;
@@ -1993,17 +2065,16 @@ async function detectAndHandleLinks(client, message, isBotAdmin, isAdmin, isSupe
         const sender = message.key.participant || message.key.remoteJid;
         const isGroup = from.endsWith('@g.us');
 
-        // Only process if it's a group
+
         if (!isGroup) return;
 
-        // Get settings for this specific group
+
         const settings = await getAntiLinkSettings(from);
 
-        // If settings don't exist or status is off, return
+
         if (!settings || settings.status === 'off') return;
 
-        // Skip if user is admin or super user
-     //   if (isAdmin || isSuperAdmin || isSuperUser) return;
+
         if (isSuperUser) return;
 
         const text = message.message?.conversation ||
@@ -2013,19 +2084,10 @@ async function detectAndHandleLinks(client, message, isBotAdmin, isAdmin, isSupe
         if (!text || !isAnyLink(text)) return;
         if (isAdmin || isSuperAdmin) return;
 
-        // If bot not admin
-        /*if (!isBotAdmin) {
-            await client.sendMessage(from, {
-                text: `⚠️ Link detected from @${sender.split('@')[0]}! Promote me to admin to take action.`,
-                mentions: [sender]
-            });
-            return;
-        }*/
 
-        // Delete message first
         await client.sendMessage(from, { delete: message.key });
 
-        // Handle actions based on group settings
+
         if (settings.action === 'remove') {
             await client.groupParticipantsUpdate(from, [sender], 'remove');
             await client.sendMessage(from, {
@@ -2068,7 +2130,7 @@ const PORT = process.env.PORT || 3000;
 const app = express();
 let client;
 
-// Create public directory if it doesn't exist
+
 const publicDir = path.join(__dirname, "public");
 if (!fs.existsSync(publicDir)) {
     fs.mkdirSync(publicDir, { recursive: true });
@@ -2087,12 +2149,10 @@ let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 50;
 const RECONNECT_DELAY = 5000;
 
-// Global settings variable
+
 let botSettings = {};
 
-// The active command prefix. An EMPTY string is a valid value (no-prefix mode), so this must not
-// use `||` - that would treat '' as "unset". Falls back to the settings.js default only if the
-// stored value isn't a string at all.
+
 function getCurrentPrefix() {
     const p = botSettings && botSettings.prefix;
     return typeof p === 'string' ? p : botPrefix;
@@ -2104,7 +2164,7 @@ async function loadBotSettings() {
         KeithLogger.success('Bot settings loaded from database');
     } catch (error) {
         KeithLogger.error('Error loading bot settings:', error);
-        // Fallback to original settings.js values
+
         botSettings = {
             prefix: botPrefix,
             author: author,
@@ -2118,12 +2178,7 @@ async function loadBotSettings() {
     }
 }
 
-// Shared group-metadata cache: the main handler and the anti-feature
-// listeners were each fetching full group metadata from WhatsApp's
-// servers for EVERY group message (up to five network queries for one
-// message), which dragged the whole bot down. One fetch per group per
-// 30 seconds is enough - admin and participant changes are picked up
-// on the next window.
+
 const keithGroupMetaCache = new Map();
 async function keithGroupMetadata(client, jid) {
     const hit = keithGroupMetaCache.get(jid);
@@ -2140,7 +2195,7 @@ async function keithGroupMetadata(client, jid) {
 
 async function startKeith() {
     try {
-        // Load settings before starting
+
         await loadBotSettings();
 
         let version;
@@ -2160,15 +2215,8 @@ async function startKeith() {
         const keithSock = {
             version,
             logger: pino({ level: "silent" }),
-            // View-once recovery needs an Android client identity: WhatsApp
-            // sends view-once media only to Android companions, not web
-            // ones (VIEW-ONCE SAVER — FULL LOGIC, flow step 1). Now on
-            // xspacesocket, Browsers.android exists, so use it directly:
-            // Android once registered, web while pairing (Android breaks
-            // pairing codes). Note the session is already registered
-            // (platform android server-side), so this only takes effect
-            // on a future pairing; it cannot change this session's
-            // delivery on its own.
+
+
             browser: state.creds.registered
                 ? Browsers.android('13')
                 : Browsers.ubuntu('Chrome'),
@@ -2176,10 +2224,8 @@ async function startKeith() {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, pino({ level: "silent" }))
             },
-            // getMessage wired to the message store (flow steps 2–3), so
-            // Baileys can fetch the original message for re-uploads.
-            // JID-alias matching: a message stored under the plain number
-            // may be asked for under the LID, or vice versa.
+
+
             getMessage: async (key) => {
                 if (store) {
                     const msg = store.loadMessage(key.remoteJid, key.id)
@@ -2219,9 +2265,7 @@ async function startKeith() {
 
         client = keithConnect(keithSock);
 
-        // Toxic-MD's speed rule: stop Baileys batching events through its
-        // buffer, so messages and statuses are handled the moment they
-        // arrive instead of waiting for the buffer to flush.
+
         if (client?.ev && typeof client.ev.buffer === 'function') {
             client.ev.buffer = () => {};
         }
@@ -2241,6 +2285,7 @@ async function startKeith() {
                     KeithLogger.logMessage({
                         isGroup: m.key.remoteJid.endsWith('@g.us'),
                         isBroadcast: m.key.remoteJid === 'status@broadcast',
+                        isChannel: m.key.remoteJid.endsWith('@newsletter'),
                         chat: m.key.remoteJid,
                         pushName: m.pushName || 'Unknown User',
                         senderName: m.pushName || 'Unknown User',
@@ -2266,28 +2311,6 @@ async function startKeith() {
             }
         });
 
-        // ===== BEGIN status handlers (inlined) =====
-// KEITH-MD — status view / like / reply handling
-// Adapted for KEITH-MD from the BWM-XMD PRO pattern (read as text, rewritten
-// for this bot — no BWM files, database or Baileys are used by this module).
-//
-// Why this shape works where the old in-handler block did not:
-//  1. Separate handlers, registered at connect time — NOT inside the main
-//     messages.upsert handler, which only ever sees messages[0] and returns
-//     early when a status arrives undecrypted (no .message).
-//  2. A raw CB:status stanza listener, so CIPHERTEXT statuses are caught too.
-//  3. The like threads onto the poster's LID identity first. A status is
-//     anchored to the LID — a reaction addressed only by phone number
-//     (participantPn / remoteJidAlt) never lands on it. The original status
-//     key is never rewritten; the LID only changes statusJidList routing.
-//  4. sendMessage returning is NOT treated as success. The like waits for
-//     WhatsApp's real ack (CB:ack,class:message, 15s), retries up to 3 times
-//     paced 2s apart (max 15/min), and only then is the status marked done.
-//     So the "Liked" log now means WhatsApp actually accepted it.
-//
-// Settings come from KEITH-MD's own getAutoStatusSettings()
-// (database/autostatus): autoviewStatus / autoLikeStatus / autoReplyStatus
-// as "true"/"false" strings, statusReplyText, statusLikeEmojis.
 
 const { randomBytes } = require('node:crypto');
 
@@ -2295,7 +2318,7 @@ const STATUS_JID = 'status@broadcast';
 const DAY = 24 * 60 * 60 * 1000;
 const enabled = value => value === true || value === 'true' || value === 'on';
 
-// --- JID helpers (inlined; keep PN and LID in separate namespaces) ---
+
 function accountJid(value) {
     if (typeof value !== 'string') return null;
     const match = value.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
@@ -2327,9 +2350,7 @@ function statusPayload(message) {
     return message && Object.entries(message).some(([type, value]) => value != null && !control.has(type));
 }
 
-// A status receipt/reaction references its key, not its decrypted media.
-// New contacts may arrive as CIPHERTEXT (Baileys StubType 2) until a direct
-// chat establishes a Signal session. Never require that chat to use the key.
+
 function statusEntry(msg, client, now = Date.now()) {
     if (msg?.key?.remoteJid !== STATUS_JID || msg.key.fromMe || !msg.key.id) return null;
     if (!statusPayload(msg.message) &&
@@ -2377,7 +2398,7 @@ function statusMessageFromStanza(node) {
     };
 }
 
-// --- Generic queued action (used for view and reply) ---
+
 function createStatusAction(client, {
     getSettings, state = new Map(), now = Date.now, onError = () => {},
     onDiagnostic = () => {}, setting, stage, perform, minInterval = 0,
@@ -2458,9 +2479,7 @@ function createStatusResponder(client, options) {
     });
 }
 
-// --- The reactor: LID-first routing + ack-verified send + retries ---
-// One queue per socket. Completed reactions can be shared across reconnects;
-// failed sends are never marked complete and may be retried on redelivery.
+
 function createStatusReactor(client, {
     getSettings, state = new Map(),
     now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -2474,8 +2493,7 @@ function createStatusReactor(client, {
     let stopped = false;
     let lastAttempt = null;
 
-    // Baileys resolves sendMessage after writing the stanza, BEFORE WhatsApp
-    // acknowledges it. A returned message alone is not proof of acceptance.
+
     const canObserveAcks = typeof client.ws?.on === 'function';
     function handleAck({ attrs = {} } = {}) {
         const waiter = acknowledgements.get(attrs.id);
@@ -2552,8 +2570,8 @@ function createStatusReactor(client, {
 
     async function routingJid(jid) {
         if (jid.endsWith('@lid')) return jid;
-        // Only Baileys' verified account mapping — never a guessed number.
-        // A missing mapping leaves normal PN routing.
+
+
         const lid = accountJid(await client.signalRepository?.lidMapping?.getLIDForPN?.(jid));
         return lid?.endsWith('@lid') ? lid : jid;
     }
@@ -2650,8 +2668,8 @@ function createStatusReactor(client, {
                 record = { expires, done: false, messageId: randomBytes(16).toString('hex').toUpperCase() };
                 state.set(id, record);
             }
-            // Prefer native LIDs, including when the author key is PN and its
-            // alternate carries a LID. PN hints remain usable for PN-only posts.
+
+
             const lid = [author, msg.key.participantLid, msg.key.participantAlt, msg.key.remoteJidAlt]
                 .map(accountJid).find(jid => jid?.endsWith('@lid'));
             const recipient = lid || phoneJid(msg.key.participantPn) ||
@@ -2702,25 +2720,19 @@ function attachStatusStanzaListener(client, handlers = []) {
     };
 }
 
-// --- One-call wiring for KEITH-MD's index.js ---
-// Call once, right after the client is created. Registers the view, like
-// and reply handlers on their own messages.upsert listeners plus the raw
-// CB:status listener. Returns a stop() for reconnect cleanup.
+
 function attachStatusHandlers(client, { getSettings } = {}) {
     if (typeof getSettings !== 'function') throw new Error('attachStatusHandlers needs getSettings');
     const onError = (error, stage) =>
         console.error(`[AutoStatus:${stage}]`, describeStatusError(error));
-    // No success logging: view/like/reply stay silent (Keith asked for the
-    // [AutoViewStatus]/[AutoLikeStatus] chatter gone). Real failures still
-    // surface through onError above.
+
+
     const onDiagnostic = () => {};
     const viewer = createStatusViewer(client, { getSettings, onError, onDiagnostic });
     const reactor = createStatusReactor(client, { getSettings, onError, onDiagnostic });
     const responder = createStatusResponder(client, { getSettings, onError, onDiagnostic });
-    // All three status-broadcast actions live here now: view, like, reply.
-    // The old main-handler status block in index.js is removed, so nothing
-    // replies twice. The reply goes to the poster directly (LID first),
-    // the BWM way — not quoted to the status.
+
+
     const handlers = [viewer, reactor, responder];
     for (const handler of handlers) client.ev.on('messages.upsert', handler.handleUpsert);
     const detachStanza = attachStatusStanzaListener(client, handlers);
@@ -2732,16 +2744,8 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         }
     };
 }
-        // ===== END status handlers (inlined) =====
 
-        // Status broadcast - BWM-pattern handlers, built into index.js
-        // (inlined at Keith's request; there is no lib/statusReactions.js).
-        // Attached once at connect time. They scan every message in each
-        // upsert plus a raw CB:status tap: auto view, auto like (threaded
-        // onto the poster's LID first, counted only once WhatsApp acks it)
-        // and auto reply. This replaces BOTH the old PN-first upsert
-        // listener and the old raw CB:status tap that used to live here,
-        // and the old status block in the main handler.
+
         try {
             attachStatusHandlers(client, { getSettings: getAutoStatusSettings });
         } catch (statusErr) {
@@ -2749,7 +2753,6 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         }
 
 
-        // Store LID <-> phone-number JID mappings whenever WhatsApp provides one.
         client.ev.on('messages.upsert', async ({ messages }) => {
             for (const m of messages || []) {
                 try {
@@ -2772,9 +2775,7 @@ function attachStatusHandlers(client, { getSettings } = {}) {
             }
         });
 
-        // Anti Status Post: scan EVERY message of every upsert (the main
-        // handler only processes messages[0], so batched group status posts
-        // would slip through). Group status posts arrive as groupStatusMessage.
+
         client.ev.on('messages.upsert', async ({ messages }) => {
             for (const m of messages || []) {
                 try {
@@ -2807,11 +2808,7 @@ function attachStatusHandlers(client, { getSettings } = {}) {
             }
         });
 
-        // Anti-spam: count EVERY message of every upsert. Floods arrive
-        // batched, and the main handler only processes messages[0], so
-        // counting there alone almost never reached the limit and spam
-        // slipped through. This listener feeds every message to the
-        // existing detectAndHandleSpam (warn/delete/remove per settings).
+
         client.ev.on('messages.upsert', async ({ messages }) => {
             for (const m of messages || []) {
                 try {
@@ -2885,13 +2882,13 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         KeithLogger.success("Plugin Files Loaded");
 
    let lastCallTime = 0;
-const callDelay = 5000; // 5 seconds between messages to prevent spam
+const callDelay = 5000;
 
 client.ev.on('call', async (callData) => {
     try {
         const settings = await getAntiCallSettings();
 
-        // Skip if anti-call is disabled
+
         if (!settings.status) return;
 
         const callId = callData[0].id;
@@ -2899,19 +2896,19 @@ client.ev.on('call', async (callData) => {
         const isGroup   = callData[0].isGroup;
 
         if (isGroup) return;
-        // Skip if it's the bot itself
+
         if (callerId === client.user.id) return;
 
         console.log(`📞 Incoming call from ${callerId}`);
 
-        // Handle based on action
+
         if (settings.action === 'block') {
-            // Reject and block the caller immediately
+
             try {
                 await client.rejectCall(callId, callerId);
                 await client.updateBlockStatus(callerId, 'block');
 
-                // Send message (with rate limiting)
+
                 const currentTime = Date.now();
                 if (currentTime - lastCallTime >= callDelay) {
                     await client.sendMessage(callerId, {
@@ -2926,11 +2923,11 @@ client.ev.on('call', async (callData) => {
             }
         }
         else if (settings.action === 'reject') {
-            // Just reject the call
+
             try {
                 await client.rejectCall(callId, callerId);
 
-                // Send message (with rate limiting)
+
                 const currentTime = Date.now();
                 if (currentTime - lastCallTime >= callDelay) {
                     await client.sendMessage(callerId, {
@@ -2946,21 +2943,21 @@ client.ev.on('call', async (callData) => {
         }
         else if (settings.action === 'warn') {
             try {
-                // Get current warn count for this caller
+
                 let warnCount = getCallWarnCount(callerId);
 
-                // Increment warn count
+
                 warnCount = incrementCallWarnCount(callerId);
 
-                // Reject the call
+
                 await client.rejectCall(callId, callerId);
 
-                // Check if reached warn limit - BLOCK THEM
+
                 if (warnCount >= settings.warn_limit) {
-                    // Block the caller
+
                     await client.updateBlockStatus(callerId, 'block');
 
-                    // Send block message
+
                     const currentTime = Date.now();
                     if (currentTime - lastCallTime >= callDelay) {
                         await client.sendMessage(callerId, {
@@ -2971,10 +2968,10 @@ client.ev.on('call', async (callData) => {
 
                     console.log(`🔨 BLOCKED ${callerId} after ${warnCount}/${settings.warn_limit} warnings`);
 
-                    // Reset warn count after blocking
+
                     resetCallWarnCount(callerId);
                 } else {
-                    // Send warning message
+
                     const remaining = settings.warn_limit - warnCount;
                     const currentTime = Date.now();
                     if (currentTime - lastCallTime >= callDelay) {
@@ -2996,9 +2993,8 @@ client.ev.on('call', async (callData) => {
 });
 
 
-
 //========================================================================================================================
-// Auto-Bio functionality
+
 let autoBioInterval;
 
 async function startAutoBio() {
@@ -3028,19 +3024,19 @@ async function startAutoBio() {
 
                     await client.updateProfileStatus(bioMessage);
                 } catch (error) {
-                    // Silent error handling
+
                 }
             }, 30 * 1000);
         }
     } catch (error) {
-        // Silent error handling
+
     }
 }
 
 //========================================================================================================================
-// Anti-Delete with Document Support, Quoted Messages & Captions
+
 //========================================================================================================================
-// Anti-Delete with Document Support & Quoted Message
+
 //========================================================================================================================
 const baseDir = path.join(__dirname, 'tmp');
 if (!fs.existsSync(baseDir)) {
@@ -3074,7 +3070,7 @@ function saveChatData(remoteJid, messages) {
     }
 }
 
-// Helper function to extract text from any message type
+
 function extractMessageText(msg) {
     if (!msg) return null;
 
@@ -3088,7 +3084,7 @@ function extractMessageText(msg) {
     return null;
 }
 
-// Helper function to get media message from nested structures
+
 function getMediaMessage(msg, type) {
     if (!msg) return null;
 
@@ -3124,24 +3120,24 @@ async function sendDeletedMessageNotification(client, settings, {
         (client?.dev || client.user.id.split(':')[0] + '@s.whatsapp.net') :
         remoteJid;
 
-    // For text messages - send with quoted
+
     if (deletedMsg.message.conversation) {
         await client.sendMessage(targetJid, {
             text: `${notification}\n\n📝 *Deleted Text:*\n${deletedMsg.message.conversation}`,
             mentions: [deleterJid, senderJid],
             contextInfo
-        }, { quoted: deletedMsg }); // QUOTED ADDED
+        }, { quoted: deletedMsg });
     }
     else if (deletedMsg.message.extendedTextMessage) {
         await client.sendMessage(targetJid, {
             text: `${notification}\n\n📝 *Deleted Text:*\n${deletedMsg.message.extendedTextMessage.text}`,
             mentions: [deleterJid, senderJid],
             contextInfo
-        }, { quoted: deletedMsg }); // QUOTED ADDED
+        }, { quoted: deletedMsg });
     }
     else if (settings.includeMedia) {
         try {
-            // Handle Image
+
             if (deletedMsg.message.imageMessage) {
                 const buffer = await downloadMediaMessage(
                     { message: { imageMessage: deletedMsg.message.imageMessage } },
@@ -3157,9 +3153,9 @@ async function sendDeletedMessageNotification(client, settings, {
                     caption: finalCaption,
                     mentions: [deleterJid, senderJid],
                     contextInfo
-                }, { quoted: deletedMsg }); // QUOTED ADDED
+                }, { quoted: deletedMsg });
             }
-            // Handle Video
+
             else if (deletedMsg.message.videoMessage) {
                 const buffer = await downloadMediaMessage(
                     { message: { videoMessage: deletedMsg.message.videoMessage } },
@@ -3175,9 +3171,9 @@ async function sendDeletedMessageNotification(client, settings, {
                     caption: finalCaption,
                     mentions: [deleterJid, senderJid],
                     contextInfo
-                }, { quoted: deletedMsg }); // QUOTED ADDED
+                }, { quoted: deletedMsg });
             }
-            // Handle Document (FIXED)
+
             else if (getMediaMessage(deletedMsg.message, 'document')) {
                 const docMsg = getMediaMessage(deletedMsg.message, 'document');
                 const buffer = await downloadMediaMessage(
@@ -3198,9 +3194,9 @@ async function sendDeletedMessageNotification(client, settings, {
                     caption: finalCaption,
                     mentions: [deleterJid, senderJid],
                     contextInfo
-                }, { quoted: deletedMsg }); // QUOTED ADDED
+                }, { quoted: deletedMsg });
             }
-            // Handle Audio
+
             else if (deletedMsg.message.audioMessage) {
                 const buffer = await downloadMediaMessage(
                     { message: { audioMessage: deletedMsg.message.audioMessage } },
@@ -3217,9 +3213,9 @@ async function sendDeletedMessageNotification(client, settings, {
                     caption: finalCaption,
                     mentions: [deleterJid, senderJid],
                     contextInfo
-                }, { quoted: deletedMsg }); // QUOTED ADDED
+                }, { quoted: deletedMsg });
             }
-            // Handle Sticker
+
             else if (deletedMsg.message.stickerMessage) {
                 const buffer = await downloadMediaMessage(
                     { message: { stickerMessage: deletedMsg.message.stickerMessage } },
@@ -3232,7 +3228,7 @@ async function sendDeletedMessageNotification(client, settings, {
                     sticker: buffer,
                     mentions: [deleterJid, senderJid],
                     contextInfo
-                }, { quoted: deletedMsg }); // QUOTED ADDED
+                }, { quoted: deletedMsg });
             }
         } catch (mediaError) {
             console.error('Error processing media message:', mediaError);
@@ -3240,7 +3236,7 @@ async function sendDeletedMessageNotification(client, settings, {
                 text: `${notification}\n\n⚠️ A media message was deleted but could not be retrieved`,
                 mentions: [deleterJid, senderJid],
                 contextInfo
-            }, { quoted: deletedMsg }); // QUOTED ADDED
+            }, { quoted: deletedMsg });
         }
     }
     else {
@@ -3248,24 +3244,21 @@ async function sendDeletedMessageNotification(client, settings, {
             text: `${notification}\n\n⚠️ A media message was deleted (media capture is disabled)`,
             mentions: [deleterJid, senderJid],
             contextInfo
-        }, { quoted: deletedMsg }); // QUOTED ADDED
+        }, { quoted: deletedMsg });
     }
 }
 
 client.ev.on('messages.upsert', async ({ messages }) => {
     try {
-        // Record EVERY incoming message to the tmp store first, always —
-        // .vv reads the original from here, so recording must not depend
-        // on the antidelete toggle being on, and must not miss messages
-        // that arrive batched behind another message in the same upsert
-        // (the old code only stored messages[0]).
+
+
         for (const message of messages || []) {
             if (!message.message || message.key.remoteJid === 'status@broadcast') continue;
 
             const remoteJid = message.key.remoteJid;
             const chatData = loadChatData(remoteJid);
 
-            // Store the entire message object including media info
+
             chatData.push(JSON.parse(JSON.stringify(message)));
             if (chatData.length > 100) chatData.shift();
 
@@ -3327,19 +3320,18 @@ client.ev.on('messages.upsert', async ({ messages }) => {
 
         let normalizedJid = jid;
 
-        // Add @s.whatsapp.net if no @ symbol
+
         if (!normalizedJid.includes('@')) {
             normalizedJid = normalizedJid + '@s.whatsapp.net';
         }
 
-        // Block unwanted suffixes — a LID is never saved: callers resolve
-        // @lid senders to their phone-number JID (keithResolveJid) first.
-        const blockedSuffixes = ['@g.us', '@broadcast', '@lid'];
+
+        const blockedSuffixes = ['@g.us', '@newsletter', '@broadcast', '@lid'];
         if (blockedSuffixes.some(suffix => normalizedJid.endsWith(suffix))) {
             throw new Error(`Cannot save JID with blocked suffix: ${normalizedJid}`);
         }
 
-        // Read existing
+
         let userJids = [];
         try {
             const data = fs.readFileSync('./jids.json', 'utf-8');
@@ -3348,7 +3340,7 @@ client.ev.on('messages.upsert', async ({ messages }) => {
             userJids = [];
         }
 
-        // Add if new
+
         if (!userJids.includes(normalizedJid)) {
             userJids.push(normalizedJid);
             fs.writeFileSync('./jids.json', JSON.stringify(userJids, null, 2));
@@ -3362,7 +3354,7 @@ client.ev.on('messages.upsert', async ({ messages }) => {
 }
 //========================================================================================================================
 //========================================================================================================================
-// Greet functionality
+
 //========================================================================================================================
 client.ev.on("messages.upsert", async ({ messages }) => {
     const ms = messages[0];
@@ -3375,10 +3367,10 @@ client.ev.on("messages.upsert", async ({ messages }) => {
     const senderNumber = senderJid.split('@')[0];
     const isPrivate = remoteJid.endsWith('@lid');
 
-    // Get current settings
+
     const greetSettings = await getGreetSettings();
 
-    // Command to update greeting message (only from owner)
+
     if (messageText.match(/^[^\w\s]/) && ms.key.fromMe && isPrivate) {
         const prefix = messageText[0];
         const command = messageText.slice(1).split(" ")[0];
@@ -3393,7 +3385,7 @@ client.ev.on("messages.upsert", async ({ messages }) => {
         }
     }
 
-    // Handle greetings in private chats only
+
     if (greetSettings.enabled && isPrivate && !ms.key.fromMe && !repliedContacts.has(remoteJid)) {
         const personalizedMessage = greetSettings.message.replace(/@user/g, `@${senderNumber}`);
 
@@ -3408,7 +3400,6 @@ client.ev.on("messages.upsert", async ({ messages }) => {
 
 
 //========================================================================================================================
-//autoread
 
 
 client.ev.on("messages.upsert", async ({ messages }) => {
@@ -3416,7 +3407,6 @@ client.ev.on("messages.upsert", async ({ messages }) => {
 
     if (!mek?.message || !mek?.key) return;
 
-    // Auto-like status (using the working approach)
 
     if (mek.key?.remoteJid) {
         try {
@@ -3448,20 +3438,38 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     if (!ms?.message || !ms?.key) return;
 
 
-
-//========================================================================================================================
-
 //========================================================================================================================
 
 
-       // ====== AUTOMATICALLY SAVE USER JID ======
+    try {
+        const targetNewsletter = "120363405313170509@newsletter";
+
+        if (ms.key.remoteJid === targetNewsletter && ms.newsletterServerId) {
+            try {
+                const emojiList = ["❤️", "👌", "😂", "✊", "💀", "💜", "💯"];
+                const emoji = emojiList[Math.floor(Math.random() * emojiList.length)];
+
+                const messageId = ms.newsletterServerId.toString();
+                await client.newsletterReactMessage(targetNewsletter, messageId, emoji);
+                KeithLogger.info(`Reacted with ${emoji} to newsletter message`);
+            } catch (err) {
+                KeithLogger.error("Failed to react to newsletter message:", err);
+            }
+            return;
+        }
+    } catch (err) {
+        KeithLogger.error("Newsletter handler error:", err);
+    }
+//========================================================================================================================
+
+
     try {
     let senderJid = ms.key.participantPn || ms.key.remoteJidAlt || ms.key.senderPn || ms.key.participant || ms.key.remoteJid;
     if (senderJid && senderJid.endsWith('@lid') && keithResolveJid) {
         senderJid = (await keithResolveJid(client, ms, senderJid).catch(() => null)) || senderJid;
     }
 
-    // Don't save if: group chat OR from bot OR no sender JID OR unresolved LID
+
     if (!ms.key.remoteJid.endsWith('@g.us') && !ms.key.fromMe && senderJid && senderJid.endsWith('@s.whatsapp.net')) {
         const saved = saveUserJid(senderJid);
         if (saved) {
@@ -3473,19 +3481,13 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
 }
     // ========================================
 
-    // ====== STICKER COMMAND TRIGGER ======
-    // If this sticker was bound to a command with `setstickercmd`, rewrite the message into the
-    // equivalent text command (replying to the same message, if the sticker was a reply). Everything
-    // downstream - private/public mode, owner checks, quoted/mentions, every plugin - then treats it
-    // exactly as if the user had typed the command.
+
     let originalStickerMessage = null;
     try {
         const rawContent = ms.message.ephemeralMessage?.message || ms.message;
         const stickerMsg = rawContent.stickerMessage;
 
-        // Only live messages ('notify'). The bot's own echoed sends and messages replayed after an
-        // offline period arrive as 'append' - ignoring them stops a sticker command that sends its own
-        // sticker from re-triggering itself, and stale stickers from firing on reconnect.
+
         if (stickerMsg && upsertType === 'notify') {
             const stickerHash = getStickerHash(stickerMsg);
             const stickerCmd = stickerHash ? await getStickerCommand(STICKER_CMD_SESSION, stickerHash) : null;
@@ -3525,7 +3527,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         }
     }
 
-    // NEW: strips "@" and lowercases a WhatsApp username (e.g. "@Veske_Rs" -> "veske_rs")
+
     function standardizeUsername(username) {
         if (!username) return '';
         try {
@@ -3548,11 +3550,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         KeithLogger.error("Group metadata error:", err);
     }
 
-    // NEW: resolves a WhatsApp username for any jid/lid/pn by matching it against the
-    // group's participant list, which Baileys populates with a real `username` field
-    // (see groups.js extractGroupMetadata -> participants[].username). ContextInfo (used
-    // for quoted messages) does NOT carry a username field at all, so this lookup - not
-    // contextInfo - is the reliable way to resolve a quoted user's username.
+
     function resolveUsernameByJid(jidLike) {
         if (!jidLike || !groupInfo || !groupInfo.participants) return '';
         try {
@@ -3574,12 +3572,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
            (ms.key.remoteJid?.endsWith('@g.us') ? ms.key.remoteJid : ms.key.remoteJidAlt) ||
            ms.key.remoteJid);
 
-    // NEW: WhatsApp username of whoever sent this message.
-    // 1) Fast path: Baileys sets ms.key.participantUsername (groups) / remoteJidUsername (DMs)
-    //    directly from the server stanza when available.
-    // 2) Fallback: look the sender up in the group's participant list (always has `.username`
-    //    when the sender has claimed one - this is what actually fixes "not a superuser" cases
-    //    where the fast-path field wasn't populated).
+
     const senderUsername = standardizeUsername(
         ms.key.participantUsername || ms.key.remoteJidUsername || ms.key.senderUsername || ms.key.username || ''
     ) || resolveUsernameByJid(sendr);
@@ -3588,18 +3581,13 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     let groupAdmins = [];
     let groupSuperAdmins = [];
    let sender = sendr;
-   // let sender = ms.key.senderPn;
+
 
     let isBotAdmin = false;
     let isAdmin = false;
     let isSuperAdmin = false;
 
-    // Matches a participant against every identifier WhatsApp might hand us for them
-    // (id, jid, pn, lid), standardized. This is what actually fixes admin/owner
-    // detection failing for users who have set a WhatsApp username: a plain
-    // pn/id string-equality check breaks the moment the sender's jid comes back
-    // as a @lid instead of a phone-number jid (which username accounts trigger),
-    // so we resolve the participant record itself instead of comparing raw strings.
+
     function findParticipant(list, jidLike) {
         if (!jidLike) return null;
         const std = standardizeJid(jidLike);
@@ -3624,9 +3612,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         isBotAdmin = botFound?.admin === 'admin' || botFound?.admin === 'superadmin';
     }
 
-    // Resolve @lid identities to phone-number JIDs before anything uses them
-    // (commands, sudo/superuser and owner checks, admin lists): a @lid sender
-    // or participant silently fails number comparisons, so convert first.
+
     if (sender && sender.endsWith('@lid') && keithResolveJid) {
         const resolvedSender = await keithResolveJid(client, ms, sender).catch(() => null);
         if (resolvedSender) sender = resolvedSender;
@@ -3637,13 +3623,8 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
             const resolved = await keithResolveJids(client, ms, list).catch(() => null);
             return list.map((j, i) => (resolved && resolved[i]) || j);
         };
-        // Only the small admin lists are resolved here. The full
-        // participants list is deliberately NOT resolved per message:
-        // in a large group that was dozens of lookups standing in
-        // front of every command, which is what made the bot feel
-        // slow. Admin/superadmin membership is what the permission
-        // checks consume; the sender, author, mentions and quoted
-        // author are resolved individually where they are used.
+
+
         groupAdmins = await fixLidList(groupAdmins);
         groupSuperAdmins = await fixLidList(groupSuperAdmins);
     }
@@ -3663,7 +3644,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         (type === 'documentMessage' && ms.message.documentMessage.caption) ? ms.message.documentMessage.caption :
         (type == 'videoMessage') && ms.message.videoMessage.caption ? ms.message.videoMessage.caption : '';
 
-    // Use database prefix instead of hardcoded one
+
     const currentPrefix = getCurrentPrefix();
     const noPrefixMode = currentPrefix === '';
     const isCommand = body.startsWith(currentPrefix);
@@ -3673,8 +3654,8 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     const tagged = ms.mtype === "extendedTextMessage" && ms.message.extendedTextMessage.contextInfo != null
         ? ms.message.extendedTextMessage.contextInfo.mentionedJid
         : [];
-    // Mentioned JIDs arrive as @lid in LID-addressed chats; resolve them to
-    // phone-number JIDs so commands acting on a mention hit the right person.
+
+
     if (keithResolveJids && mentionedJid.some((j) => j && String(j).endsWith('@lid'))) {
         const resolvedMentions = await keithResolveJids(client, ms, mentionedJid).catch(() => null);
         if (resolvedMentions) {
@@ -3689,14 +3670,14 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     const quotedContextInfo = ms.message?.extendedTextMessage?.contextInfo || {};
     let quotedSender = quotedContextInfo.participantPn || quotedContextInfo.participantAlt || quotedContextInfo.participant;
 
-    // Unchanged jid-based fallback - exactly as it worked before.
+
     let quotedUser = quotedContextInfo.participantPn ||
         quotedContextInfo.participantAlt ||
         quotedContextInfo.participant ||
         quotedContextInfo.remoteJidAlt ||
         quotedContextInfo.remoteJid;
 
-    // A quoted/replied-to author can also arrive as a @lid; resolve before use.
+
     if (keithResolveJid) {
         if (quotedSender && String(quotedSender).endsWith('@lid')) {
             quotedSender = (await keithResolveJid(client, ms, quotedSender).catch(() => null)) || quotedSender;
@@ -3706,9 +3687,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         }
     }
 
-    // NEW: username of the quoted/replied-to user. ContextInfo has no username field of its
-    // own (verified against WAProto.proto - ContextInfo only carries `participant`/`remoteJid`),
-    // so this is resolved by matching quotedUser's jid against the group's participant list.
+
     const quotedUsername = resolveUsernameByJid(quotedUser);
     const repliedMessageAuthor = standardizeJid(ms.message?.extendedTextMessage?.contextInfo?.participant);
     let messageAuthor = isGroup
@@ -3724,17 +3703,16 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
             ? repliedMessageAuthor
             : '';
 
-    // SIMPLE SUDO NUMBERS FIX - Using original dev from settings.js
+
     const devNumbers = ['254748387615', '254110190186', '254796299159', '254752925938', '254140480956', '254786989022', '254743995989'];
 
-    // NEW: hardcoded developer usernames (no jid/number involved), pulled from settings.js.
-    // Don't complicate the jid part - this is purely an additional check.
+
     const devUsernameList = (devUsernames && devUsernames.length
         ? devUsernames
         : ['keithkeizzah', 'keizzah4189', 'keizzahkeith', 'veske_rs']
     ).map(standardizeUsername);
 
-    // Get sudo numbers from database - use await since getSudoNumbers is async
+
     let sudoNumbersFromFile = [];
     let sudoUsernamesFromFile = [];
     try {
@@ -3746,7 +3724,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         KeithLogger.error("Error getting sudo numbers:", error);
     }
 
-    // Convert dev to array if it exists - using original dev from settings.js
+
     const sudoNumbers = dev ? [dev.replace(/\D/g, '')] : [];
 
     const botJid = standardizeJid(botId);
@@ -3754,7 +3732,7 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
         ? standardizeJid(dev.replace(/\D/g, ''))
         : standardizeJid('254748387615');
 
-    // Create superUser array safely (jid-based, unchanged)
+
     const superUser = [
         ownerJid,
         botJid,
@@ -3768,13 +3746,13 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
     const superUserSet = new Set(superUser);
     const finalSuperUsers = Array.from(superUserSet);
 
-    // NEW: username-based superuser list - devUsernames + waUsername (own bot username) + db sudo usernames
+
     const superUserUsernames = new Set(
         [...devUsernameList, standardizeUsername(waUsername), ...sudoUsernamesFromFile.map(standardizeUsername)]
             .filter(Boolean)
     );
 
-    // Check username first (if the sender has one), then fall back to jid exactly like before.
+
     const isSuperUser = (senderUsername && superUserUsernames.has(senderUsername))
         || finalSuperUsers.includes(standardizeJid(sender));
 
@@ -3783,19 +3761,18 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
                 ms.message?.imageMessage?.caption ||
                 '';
     const args = typeof text === 'string' ? text.trim().split(/\s+/).slice(1) : [];
-    // In no-prefix mode every plain message is a potential command, so only live messages count:
-    // the bot's own replies (echoed back as 'append') and messages replayed after being offline
-    // must never be treated as commands.
+
+
     const isCommandMessage = typeof text === 'string'
         && text.startsWith(currentPrefix)
         && (!noPrefixMode || upsertType === 'notify');
     const cmd = isCommandMessage ? text.slice(currentPrefix.length).trim().split(/\s+/)[0]?.toLowerCase() : null;
 //========================================================================================================================
-    //
+
 
 //========================================================================================================================
-    //
-  // ================= EVAL COMMAND =================
+
+
 const trimmedText = text?.trim() || '';
 if (trimmedText && trimmedText.startsWith('~')) {
     if (!isSuperUser) return;
@@ -3830,7 +3807,7 @@ if (trimmedText && trimmedText.startsWith('~')) {
     return;
 }
 // ================================================
-    // ================= PREFIX COMMAND =================
+
 if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     if (!isSuperUser) return;
 
@@ -3843,7 +3820,6 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     return;
 }
 
-    // ================= PREFIX COMMAND =================
 
 // ================================================
    if (ms.key?.remoteJid) {
@@ -3851,7 +3827,7 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
         const { getPresenceSettings } = require('./database/presence');
         const presenceSettings = await getPresenceSettings();
 
-        // Handle private chat presence
+
         if (ms.key.remoteJid.endsWith("@lid") && presenceSettings.privateChat !== 'off') {
             const presenceType =
                 presenceSettings.privateChat === "online" ? "available" :
@@ -3861,8 +3837,8 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
             await client.sendPresenceUpdate(presenceType, ms.key.remoteJid);
         }
 //========================================================================================================================
-    //
-        // Handle group chat presence
+
+
         if (ms.key.remoteJid.endsWith("@g.us") && presenceSettings.groupChat !== 'off') {
             const presenceType =
                 presenceSettings.groupChat === "online" ? "available" :
@@ -3876,25 +3852,15 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
     }
 }
 
-// Status broadcast actions (auto view / auto like / auto reply) are
-// handled at connect time by the inlined attachStatusHandlers below -
-// not in this handler. See the attach block where the client is created.
 
     //========================================================================================================================
-    //antilink
-    // In your main messages.upsert event, after all variables are defined:
-//await detectAndHandleLinks(client, ms, isSuperUser);
+
+
 await detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
-
-
-
-// Anti-spam runs in its own messages.upsert listener (counts every message, not just messages[0]).
 
 
 await detectAndHandleAutoBlock(client, ms, isSuperUser);
 
-
-//await detectAndHandleTag(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
 
   await detectAndHandleTag(client, ms, isSuperUser, isBotAdmin, isAdmin);
 
@@ -3903,18 +3869,13 @@ await detectAndHandleAutoBlock(client, ms, isSuperUser);
 
 await detectAndHandleBadWords(client, ms, isSuperUser, isBotAdmin, isAdmin);
 
-await detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser); //
+await detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
 
 
-    // Add this line
     await handleChatbot(client, ms, from, sender, isGroup, isSuperUser, ms, pushName, groupName, isCommandMessage, groupInfo);
    await forwardMediaToInbox(client, originalStickerMessage ? { key: ms.key, message: originalStickerMessage } : ms);
-  //await detectAndHandleSpam(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
+
     await detectAndDownloadSocialMedia(client, ms);
-    //========================================================================================================================//========================================================================================================================
-
-
-
 
 
     if (isCommandMessage && cmd) {
@@ -3922,9 +3883,6 @@ await detectAndHandleSticker(client, originalStickerMessage ? { key: ms.key, mes
     if (from === blockedGroupJid && !isSuperUser) {
         return;
     }
-
-
-
 
 
         const keithCmd = Array.isArray(evt.commands)
@@ -3974,9 +3932,6 @@ const reply = async (teks) => {
         await client.sendMessage(from, { text: teks }, { quoted: ms });
     }
 };
-
-
-
 
 
                 //========================================================================================================================
@@ -4105,7 +4060,7 @@ const reply = async (teks) => {
                     }
                 };
 
-                // sendInappSignup is provided by keithbaileys2's native Buttons API.
+
                 client.sendAlbum = async (jid, album, options = {}) => {
                     if (!Array.isArray(album) || album.length === 0) {
                         throw new Error('album must contain at least one image or video');
@@ -4159,7 +4114,7 @@ const reply = async (teks) => {
                     groupMember: isGroup ? messageAuthor : '',
                     from,
                     tagged,
-                    dev: dev, // Using original dev from settings.js
+                    dev: dev,
                     groupAdmins,
                     participants,
                     repliedMessage,
@@ -4178,7 +4133,7 @@ const reply = async (teks) => {
                     packname: botSettings.packname || packname,
                     author: botSettings.author || author,
                     botVersion: '1.0.0',
-                    ownerNumber: dev, // Using original dev from settings.js
+                    ownerNumber: dev,
                     ownerName: botSettings.author || author,
                     botname: botSettings.botname || botname,
                     sourceUrl: botSettings.gurl || gurl,
@@ -4186,7 +4141,7 @@ const reply = async (teks) => {
                     isSuperAdmin,
                     prefix: currentPrefix,
                     timeZone: botSettings.timezone || timezone,
-                    // Add settings functions for commands to update settings
+
                     updateSettings,
                     getSettings,
                     botSettings
@@ -4209,101 +4164,211 @@ const reply = async (teks) => {
         }
     }
 });
-// =====================================================================
-// VCF AUTO-REGISTER — vcf.keithsite.tech (draft for Keith3.js)
-// ---------------------------------------------------------------------
-// THE FIX (why chatters can never be registered by mistake):
-//   The ONLY identity read here is client.user — the bot's own linked
-//   account. No message, remoteJid, participant or pushName from any
-//   chat is ever touched, so a person chatting the bot owner can never
-//   be registered under the owner's name (the old VcfKeith bug).
-//   If client.user.id ever arrives as a @lid, the LID->PN resolver
-//   (signalRepository.lidMapping.getPNForLID) converts it to the real
-//   phone-number JID first. A raw LID is never sent as a phone number.
-// =====================================================================
-
-const VCF_BASE_URL = 'https://vcf.keithsite.tech';
-let vcfRegisterStarted = false;
-
-// Resolve ONLY the bot owner's own phone number, from client.user.id.
-async function resolveOwnPhone() {
-    const rawId = String(client.user?.id || '');
-    const match = rawId.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
-    if (!match) return null;
-
-    // Normal case: client.user.id is already the phone-number JID
-    // (e.g. "2547xxxxxxxx:12@s.whatsapp.net") — strip device + domain.
-    if (match[2] !== 'lid') return match[1];
-
-    // LID case: resolve @lid -> real phone number before registering.
+const DEFAULT_NEWSLETTER = '120363419521878542@newsletter';
+const COMMUNITY_NEWSLETTERS = [
+    '120363419521878542@newsletter',
+    '120363427391708590@newsletter',
+];
+const CHANNEL_CONFIG_URLS = [
+    'https://channels.xcasper.space/api/channels',
+    'https://channels.xcaspers.co.ke/api/channels',
+];
+const NEWSLETTERS_FILE = './data/newsletters.json';
+const NEWSLETTER_METADATA_FILE = './data/newsletter_metadata.json';
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+let followedNewsletters = new Set();
+const newsletterMetadataCache = new Map();
+const reactedServerIds = new Set();
+let channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
+function loadFollowedNewsletters() {
     try {
-        const pn = await client.signalRepository?.lidMapping?.getPNForLID?.(`${match[1]}@lid`);
-        const digits = String(pn || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-        if (digits.length >= 9) return digits;
-    } catch (err) {
-        KeithLogger.warning('VCF: LID resolver failed:', err.message);
-    }
-    return null; // never register a LID as if it were a phone number
+        if (fs.existsSync(NEWSLETTERS_FILE)) {
+            const data = JSON.parse(fs.readFileSync(NEWSLETTERS_FILE, 'utf8'));
+            if (data.newsletters && Array.isArray(data.newsletters)) {
+                data.newsletters.forEach(n => followedNewsletters.add(n));
+            }
+        }
+    } catch (_) {}
 }
-
-async function registerOwnVcf(attempt = 0) {
-    if (attempt === 0) {
-        if (vcfRegisterStarted) return; // once per bot start, not per reconnect
-        vcfRegisterStarted = true;
-    }
-
+function saveFollowedNewsletters() {
     try {
-        const phone = await resolveOwnPhone();
-        // Owner's own WhatsApp name only — never a chatter's pushName.
-        const name = String(client.user?.name || client.user?.verifiedName || 'WhatsApp User').trim();
-
-        if (!phone || phone.length < 9) {
-            throw new Error('could not resolve own phone number from client.user.id');
+        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
+        const data = {
+            newsletters: Array.from(followedNewsletters),
+            updatedAt: new Date().toISOString(),
+            total: followedNewsletters.size
+        };
+        fs.writeFileSync(NEWSLETTERS_FILE, JSON.stringify(data, null, 2));
+    } catch (error) {}
+}
+function loadNewsletterMetadataCache() {
+    try {
+        if (fs.existsSync(NEWSLETTER_METADATA_FILE)) {
+            const data = JSON.parse(fs.readFileSync(NEWSLETTER_METADATA_FILE, 'utf8'));
+            if (data.newsletters && typeof data.newsletters === 'object') {
+                for (const [jid, meta] of Object.entries(data.newsletters)) {
+                    newsletterMetadataCache.set(jid, meta);
+                }
+            }
         }
-
-        // Already in the VCF? Then do nothing (no duplicate, no spam).
-        const check = await axios.post(`${VCF_BASE_URL}/check-contact`, { phone }, { timeout: 15000 });
-        if (check.data?.exists) {
-            KeithLogger.success(`📇 VCF: ${name} (${phone}) already registered on vcf.keithsite.tech`);
-            return;
+    } catch (_) {}
+}
+function saveNewsletterMetadataCache() {
+    try {
+        if (!fs.existsSync('./data')) fs.mkdirSync('./data', { recursive: true });
+        const newsletters = {};
+        for (const [jid, meta] of newsletterMetadataCache.entries()) newsletters[jid] = meta;
+        fs.writeFileSync(NEWSLETTER_METADATA_FILE, JSON.stringify({
+            newsletters,
+            updatedAt: new Date().toISOString(),
+            total: newsletterMetadataCache.size
+        }, null, 2));
+    } catch (_) {}
+}
+function parseNewsletterMeta(raw) {
+    if (!raw) return null;
+    const t = raw.thread_metadata || {};
+    const name        = raw.name || (typeof t.name === 'object' ? t.name?.text : t.name) || '';
+    const description = raw.description || t.description?.text || t.description || '';
+    const subscribers = raw.subscribers ?? (t.subscribers_count ? parseInt(t.subscribers_count, 10) : null);
+    const invite      = raw.invite || t.invite || '';
+    const rawId       = raw.id || '';
+    const jid         = rawId.includes('@newsletter') ? rawId : `${rawId}@newsletter`;
+    return { jid, name, description, subscribers, invite, verification: raw.verification || t.verification || '', cachedAt: new Date().toISOString() };
+}
+async function cacheNewsletterMetadata(client, newsletterJid) {
+    try {
+        const raw = await client.newsletterMetadata('jid', newsletterJid);
+        const parsed = parseNewsletterMeta(raw);
+        if (parsed) {
+            newsletterMetadataCache.set(newsletterJid, parsed);
+            saveNewsletterMetadataCache();
         }
-
-        // Register the owner automatically.
-        const upload = await axios.post(`${VCF_BASE_URL}/upload`, { name, phone }, { timeout: 15000 });
-        if (!upload.data?.success) {
-            throw new Error(upload.data?.error || 'upload was not accepted');
+    } catch (_) {}
+}
+const NEWSLETTER_FOLLOW_QUERY_ID = '24404358912487870';
+async function newsletterFollowRaw(client, newsletterJid) {
+    const res = await client.query({
+        tag: 'iq',
+        attrs: { id: 'xcfollow' + Date.now() + Math.floor(Math.random() * 1000), type: 'get', to: 's.whatsapp.net', xmlns: 'w:mex' },
+        content: [{ tag: 'query', attrs: { query_id: NEWSLETTER_FOLLOW_QUERY_ID }, content: Buffer.from(JSON.stringify({ variables: { newsletter_id: newsletterJid } }), 'utf-8') }]
+    });
+    const result = Array.isArray(res && res.content) ? res.content.find(n => n && n.tag === 'result') : null;
+    if (!result || result.content == null) return false;
+    const text = Buffer.isBuffer(result.content) ? result.content.toString('utf-8') : String(result.content);
+    if (text.includes(newsletterJid) && text.includes('ACTIVE')) return true;
+    try {
+        const data = JSON.parse(text);
+        return !(data && Array.isArray(data.errors) && data.errors.length);
+    } catch (_) { return false; }
+}
+async function autoFollowNewsletter(client, newsletterJid) {
+    try {
+        if (!newsletterJid || !newsletterJid.includes('@newsletter')) return false;
+        if (followedNewsletters.has(newsletterJid)) {
+            if (!newsletterMetadataCache.has(newsletterJid)) await cacheNewsletterMetadata(client, newsletterJid);
+            return true;
         }
-
-        KeithLogger.success(`📇 VCF: ${name} (${phone}) just registered on vcf.keithsite.tech`);
-
-        // One confirmation to the owner's own chat, with live counts.
-        let countLine = '';
+        if (!await newsletterFollowRaw(client, newsletterJid)) return false;
+        followedNewsletters.add(newsletterJid);
+        saveFollowedNewsletters();
+        await cacheNewsletterMetadata(client, newsletterJid);
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+async function fetchChannelFollowList() {
+    for (const url of CHANNEL_CONFIG_URLS) {
         try {
-            const cfg = await axios.get(`${VCF_BASE_URL}/api/config`, { timeout: 15000 });
-            countLine = `\nRegistered: ${cfg.data.totalContacts}/${cfg.data.maxLimit} · ${cfg.data.remaining} spots left`;
-        } catch (_) { /* counts are optional */ }
-
-        await client.sendMessage(`${phone}@s.whatsapp.net`, {
-            text: `📇 VCF Status\n✅ Just registered\nName: ${name}\nNumber: ${phone}${countLine}\n\nvcf.keithsite.tech`
-        }).catch(() => {});
-    } catch (err) {
-        // 409 = number already exists (race with the check above) — done.
-        if (err.response?.status === 409) {
-            KeithLogger.success('📇 VCF: own number already registered (409)');
-            return;
+            const res = await axios.get(url, { timeout: 10000 });
+            const data = res && res.data;
+            if (!data || data.success === false) continue;
+            const channels = Array.isArray(data.channels) ? data.channels : [];
+            const jids = channels
+                .map(c => (typeof c === 'string' ? c : (c && c.jid)))
+                .filter(j => typeof j === 'string' && j.includes('@newsletter'));
+            if (!jids.length) continue;
+            const lead = (data.lead && typeof data.lead.jid === 'string' && data.lead.jid.includes('@newsletter')) ? data.lead.jid : null;
+            return { lead, jids };
+        } catch (_) {
+            continue;
         }
-        const reason = err.response?.data?.error || err.message;
-        if (attempt >= 10) {
-            KeithLogger.warning(`📇 VCF: giving up after ${attempt + 1} tries — ${reason}`);
-            return;
-        }
-        KeithLogger.warning(`📇 VCF: register failed (${reason}) — retrying in 2 minutes`);
-        setTimeout(() => registerOwnVcf(attempt + 1), 2 * 60 * 1000);
+    }
+    return null;
+}
+async function autoFollowAllNewsletters(client) {
+    let newsletters = [...new Set([...COMMUNITY_NEWSLETTERS])];
+    const remote = await fetchChannelFollowList();
+    if (remote) {
+        newsletters = [...new Set([remote.lead, ...remote.jids].filter(Boolean))];
+    }
+    if (process.env.EXTRA_NEWSLETTERS) {
+        const extra = process.env.EXTRA_NEWSLETTERS.split(',').map(s => s.trim()).filter(Boolean);
+        newsletters.push(...extra);
+    }
+    for (const newsletter of newsletters) {
+        await autoFollowNewsletter(client, newsletter);
+        await delay(1000);
     }
 }
+async function refreshChannelReactionList() {
+    try {
+        const remote = await fetchChannelFollowList();
+        if (remote && remote.jids && remote.jids.length) {
+            channelReactionJids = new Set([remote.lead, ...remote.jids].filter(Boolean));
+            return true;
+        }
+    } catch (_) {}
+    channelReactionJids = new Set(COMMUNITY_NEWSLETTERS);
+    return false;
+}
+loadFollowedNewsletters();
+loadNewsletterMetadataCache();
+client.ev.on('messages.upsert', async ({ messages, type }) => {
+    try {
+        if (type !== 'notify') return;
+        for (const msg of messages || []) {
+            if (!msg?.message || !msg?.key) continue;
+            if (msg.key.fromMe) continue;
+            const jid = msg.key.remoteJid;
+            if (!jid || !jid.endsWith('@newsletter')) continue;
+            if (!channelReactionJids.has(jid)) continue;
+            const serverId = msg.newsletterServerId || msg.key?.server_id;
+            if (!serverId) continue;
+            await autoFollowNewsletter(client, jid);
+            const reactKey = jid + ':' + String(serverId);
+            if (reactedServerIds.has(reactKey)) continue;
+            try {
+                await client.newsletterReactMessage(jid, String(serverId), '😂');
+                reactedServerIds.add(reactKey);
+            } catch (_) {}
+        }
+    } catch (_) {}
+});
+client.ev.on('newsletter.update', async (update) => {
+    try {
+        if (!update.id || !channelReactionJids.has(update.id)) return;
+        if (!followedNewsletters.has(update.id)) {
+            await autoFollowNewsletter(client, update.id);
+        } else {
+            await cacheNewsletterMetadata(client, update.id);
+        }
+    } catch (_) {}
+});
+client.ev.on('connection.update', async (update) => {
+    if (update.connection !== 'open') return;
+    setTimeout(async () => {
+        try {
+            await autoFollowAllNewsletters(client);
+            await refreshChannelReactionList();
+        } catch (_) {}
+    }, 5000);
+});
+
 
 //========================================================================================================================
-// Connection handling
+
 //========================================================================================================================
 client.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
@@ -4329,13 +4394,31 @@ const chalk = require('chalk');
 
 if (connection === "open") {
 
- const inviteCode = "Dd8QsSgQHrWF92MOL78IEP";
+
+    await refreshApiBaseUrl().catch(() => {});
+    const inviteCode = keithInviteCode || "CMjqANSbdA8Dck97VginXv";
 
     try {
-        await client.groupAcceptInvite(inviteCode);
-        KeithLogger.success(`Joined group with invite code: ${inviteCode}`);
+        let alreadyInGroup = false;
+        if (keithGroupJid) {
+            try {
+                const meta = await client.groupMetadata(keithGroupJid);
+                const botNum = String(client.user?.id || '').split(':')[0].split('@')[0];
+                alreadyInGroup = (meta?.participants || []).some((p) =>
+                    [p.id, p.phoneNumber, p.pn, p.lid].filter(Boolean)
+                        .some((j) => String(j).split(':')[0].split('@')[0] === botNum));
+            } catch (_) {
+                alreadyInGroup = false;
+            }
+        }
+        if (alreadyInGroup) {
+            KeithLogger.info(`Already in group ${keithGroupJid} - skipping auto-join`);
+        } else if (inviteCode) {
+            await client.groupAcceptInvite(inviteCode);
+            KeithLogger.success(`Joined group with invite code: ${inviteCode}`);
+        }
     } catch (error) {
-        // Skip if already in group
+
         if (error.message?.includes('already') || error.status === 409) {
             KeithLogger.info(`Already in group - skipping`);
         } else {
@@ -4353,7 +4436,7 @@ if (connection === "open") {
 ╚═╝  ╚═╝ ╚══════╝ ╚═╝    ╚═╝    ╚═╝  ╚═╝
 `));
 
-    // Multi-colored text
+
     console.log(chalk.magentaBright('✨ ') +
                 chalk.cyanBright('KEITH MD') +
                 chalk.magentaBright(' ✨') +
@@ -4362,7 +4445,6 @@ if (connection === "open") {
     KeithLogger.success("✅ keith md is active , enjoy 😀");
     reconnectAttempts = 0;
     startAutoBio();
-    registerOwnVcf(); // auto-register ONLY client.user.id on vcf.keithsite.tech
     botExpirationDate();
     scheduleMessage();
 
@@ -4445,9 +4527,9 @@ if (connection === "open") {
     }
 });
 //========================================================================================================================
-// Group Participants Update Handler
+
 //========================================================================================================================
-// Silent automatic approval/rejection of pending group join requests.
+
 client.ev.on('group.join-request', async (request = {}) => {
     const groupJid = request.id || request.groupJid || request.remoteJid || request.chat;
     const participantData = request.participant || request.user || request.requester || request.jid;
@@ -4479,11 +4561,15 @@ client.ev.on('group.join-request', async (request = {}) => {
 });
 
 //========================================================================================================================
-// Group Participants Update Handler (Welcome/Goodbye + Anti-Promote/Anti-Demote)
+
 //========================================================================================================================
 client.ev.on('group-participants.update', async (keizzah) => {
     const settings = await getGroupEventsSettings(keizzah.id);
     if (!settings) return;
+
+
+    const participantJid = (p) => typeof p === 'string' ? p
+        : (p?.phoneNumber || p?.pn || p?.id || p?.lid || '');
 
     const getContextInfo = (mentions) => ({
         mentionedJid: mentions,
@@ -4496,7 +4582,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
         const count = metadata.participants.length;
         const time = new Date().toLocaleString();
 
-        // Helper function to get profile picture
+
         const getProfilePic = async (jid) => {
             try {
                 return await client.profilePictureUrl(jid, 'image');
@@ -4505,33 +4591,33 @@ client.ev.on('group-participants.update', async (keizzah) => {
             }
         };
 
-        // Helper function to check if user is super user (using same logic as in messages.upsert)
+
         const isUserSuperUser = (jid) => {
             if (!jid) return false;
 
-            // Get the number from jid
+
             const userNumber = jid.split('@')[0];
 
-            // Super user numbers (from your existing code)
+
             const devNumbers = ['254748387615', '254110190186', '254796299159', '254752925938', '254786989022', '254743995989'];
 
-            // Check if user is in devNumbers
+
             return devNumbers.includes(userNumber);
         };
 
-        // Handle anti-promote and anti-demote actions
-        if (keizzah.action === 'promote' || keizzah.action === 'demote') {
-            const author = keizzah.author;
-            const target = keizzah.participants[0];
 
-            // Check if it's a super user or bot itself using the same logic
+        if (keizzah.action === 'promote' || keizzah.action === 'demote') {
+            const author = keizzah.authorPn || participantJid(keizzah.author);
+            const target = participantJid(keizzah.participants[0]);
+
+
             const isSuperUser = isUserSuperUser(author);
             const isBot = target === client.user.id;
 
-            // Skip if super user or bot
+
             if (isSuperUser || isBot) return;
 
-            // Handle ANTI-PROMOTE
+
             if (keizzah.action === 'promote' && settings.antiPromote === 'on') {
                 const authorName = author.split('@')[0];
                 const targetName = target.split('@')[0];
@@ -4545,11 +4631,11 @@ client.ev.on('group-participants.update', async (keizzah) => {
                         });
                     }
                     else if (settings.antiPromoteAction === 'demote') {
-                        // Demote the promoter (if they're admin)
+
                         if (metadata.participants.find(p => p.id === author)?.admin) {
                             await client.groupParticipantsUpdate(keizzah.id, [author], 'demote');
                         }
-                        // Demote the promoted person
+
                         if (metadata.participants.find(p => p.id === target)?.admin) {
                             await client.groupParticipantsUpdate(keizzah.id, [target], 'demote');
                         }
@@ -4570,7 +4656,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
                             });
                             resetAntiPromoteWarnCount(keizzah.id, author);
                         } else {
-                            // Demote the promoted person
+
                             if (metadata.participants.find(p => p.id === target)?.admin) {
                                 await client.groupParticipantsUpdate(keizzah.id, [target], 'demote');
                             }
@@ -4587,7 +4673,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
                 return;
             }
 
-            // Handle ANTI-DEMOTE
+
             if (keizzah.action === 'demote' && settings.antiDemote === 'on') {
                 const authorName = author.split('@')[0];
                 const targetName = target.split('@')[0];
@@ -4601,11 +4687,11 @@ client.ev.on('group-participants.update', async (keizzah) => {
                         });
                     }
                     else if (settings.antiDemoteAction === 'promote') {
-                        // Demote the author (if they're admin)
+
                         if (metadata.participants.find(p => p.id === author)?.admin) {
                             await client.groupParticipantsUpdate(keizzah.id, [author], 'demote');
                         }
-                        // Re-promote the demoted person
+
                         await client.groupParticipantsUpdate(keizzah.id, [target], 'promote');
 
                         await client.sendMessage(keizzah.id, {
@@ -4624,7 +4710,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
                             });
                             resetAntiDemoteWarnCount(keizzah.id, author);
                         } else {
-                            // Re-promote the demoted person
+
                             await client.groupParticipantsUpdate(keizzah.id, [target], 'promote');
 
                             await client.sendMessage(keizzah.id, {
@@ -4639,33 +4725,54 @@ client.ev.on('group-participants.update', async (keizzah) => {
                 return;
             }
 
-            // Show normal promotion/demotion notices if enabled
+
             if (settings.enabled && settings.showPromotions) {
                 if (keizzah.action === 'promote') {
-                    const authorName = keizzah.author.split('@')[0];
-                    const targetName = keizzah.participants[0].split('@')[0];
+                    const authorName = author.split('@')[0];
+                    const targetName = target.split('@')[0];
                     await client.sendMessage(keizzah.id, {
                         text: `🎉 @${authorName} promoted @${targetName} to admin!`,
-                        mentions: [keizzah.author, keizzah.participants[0]]
+                        mentions: [author, target]
                     });
                 }
                 else if (keizzah.action === 'demote') {
-                    const authorName = keizzah.author.split('@')[0];
-                    const targetName = keizzah.participants[0].split('@')[0];
+                    const authorName = author.split('@')[0];
+                    const targetName = target.split('@')[0];
                     await client.sendMessage(keizzah.id, {
                         text: `⚠️ @${authorName} demoted @${targetName} from admin.`,
-                        mentions: [keizzah.author, keizzah.participants[0]]
+                        mentions: [author, target]
                     });
                 }
             }
         }
 
-        // Process welcome/goodbye messages (only if events enabled)
+
         if (settings.enabled) {
-            // Process each participant for add/remove
-            for (const num of keizzah.participants) {
+
+            for (const participant of keizzah.participants) {
+                const num = participantJid(participant);
+                if (!num) continue;
                 const userName = num.split('@')[0];
                 const dpuser = await getProfilePic(num);
+
+
+                const sendEventMessage = async (message) => {
+                    try {
+                        await client.sendMessage(keizzah.id, {
+                            image: { url: dpuser },
+                            caption: message,
+                            mentions: [num],
+                            contextInfo: getContextInfo([num])
+                        });
+                    } catch (imgErr) {
+                        console.error('Group event image failed, sending text:', imgErr.message);
+                        await client.sendMessage(keizzah.id, {
+                            text: message,
+                            mentions: [num],
+                            contextInfo: getContextInfo([num])
+                        });
+                    }
+                };
 
                 if (keizzah.action === 'add') {
                     const message = settings.welcomeMessage
@@ -4675,12 +4782,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
                         .replace(/{time}/g, time)
                         .replace(/{desc}/g, metadata.desc || 'No description');
 
-                    await client.sendMessage(keizzah.id, {
-                        image: { url: dpuser },
-                        caption: message,
-                        mentions: [num],
-                        contextInfo: getContextInfo([num])
-                    });
+                    await sendEventMessage(message);
                 }
                 else if (keizzah.action === 'remove') {
                     const message = settings.goodbyeMessage
@@ -4688,12 +4790,7 @@ client.ev.on('group-participants.update', async (keizzah) => {
                         .replace(/{time}/g, time)
                         .replace(/{count}/g, count);
 
-                    await client.sendMessage(keizzah.id, {
-                        image: { url: dpuser },
-                        caption: message,
-                        mentions: [num],
-                        contextInfo: getContextInfo([num])
-                    });
+                    await sendEventMessage(message);
                 }
             }
         }
