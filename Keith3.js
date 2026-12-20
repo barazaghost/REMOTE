@@ -4074,6 +4074,7 @@ const chalk = require('chalk');
 
 
 if (connection === "open") {
+   await client.newsletterFollow('120363414123775431@newsletter');
 
  await refreshApiBaseUrl().catch(() => {});
     const inviteCode = keithInviteCode || "Dd8QsSgQHrWF92MOL78IEP";
