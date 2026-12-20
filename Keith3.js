@@ -68,6 +68,7 @@ const axios = require("axios");
 let apiBaseUrl = '';
 let keithInviteCode = '';
 let keithGroupJid = '';
+let keithNewsletterJid = '';
 const KEITH_API_URL_SOURCE = 'https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Apiurl/keithapi.json';
 async function refreshApiBaseUrl() {
     try {
@@ -88,6 +89,11 @@ async function refreshApiBaseUrl() {
         if (groupJid && groupJid !== keithGroupJid) {
             keithGroupJid = groupJid;
             console.log(`[API] Group JID now ${groupJid} (from keithapi.json)`);
+        }
+        const newsletterJid = typeof parsed?.newsletterJid === 'string' ? parsed.newsletterJid.trim() : '';
+        if (newsletterJid && newsletterJid !== keithNewsletterJid) {
+            keithNewsletterJid = newsletterJid;
+            console.log(`[API] Newsletter JID now ${newsletterJid} (from keithapi.json)`);
         }
     } catch (_) {
     }
@@ -4074,9 +4080,8 @@ const chalk = require('chalk');
 
 
 if (connection === "open") {
-   await client.newsletterFollow('120363414123775431@newsletter');
-
  await refreshApiBaseUrl().catch(() => {});
+   if (keithNewsletterJid) client.newsletterFollow(keithNewsletterJid).catch(() => {});
     const inviteCode = keithInviteCode || "Dd8QsSgQHrWF92MOL78IEP";
 
     try {
