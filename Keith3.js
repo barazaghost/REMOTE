@@ -2617,12 +2617,12 @@ function attachStatusHandlers(client, { getSettings } = {}) {
                     let isBotAdmin = false;
                     try {
                         const meta = await keithGroupMetadata(client, from);
-                        const match = (x, jid) => !!jid && (x.id === jid || x.phoneNumber === jid || x.pn === jid || x.lid === jid);
+                        const match = (x, jid) => !!jid && [x.id, x.phoneNumber, x.pn, x.lid].some((v) => v && jidNormalizedUser(v) === jidNormalizedUser(jid));
                         const part = meta?.participants?.find((x) => match(x, senderRaw) || match(x, senderPn));
                         isAdmin = part?.admin === 'admin' || part?.admin === 'superadmin';
                         isSuperAdmin = part?.admin === 'superadmin';
-                        const botJid = jidNormalizedUser(client.user.id);
-                        const botPart = meta?.participants?.find((x) => match(x, botJid));
+                        const botIds = [client.user?.id, client.user?.lid, client.user?.jid].filter(Boolean);
+                        const botPart = meta?.participants?.find((x) => botIds.some((botId) => match(x, botId)));
                         isBotAdmin = botPart?.admin === 'admin' || botPart?.admin === 'superadmin';
                     } catch {}
                     console.log(`[AntiStatusPost] Detected a group status post from ${senderPn} in ${from} (poster admin: ${isAdmin || isSuperAdmin}, bot admin: ${isBotAdmin}).`);
