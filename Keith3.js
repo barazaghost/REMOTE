@@ -2093,9 +2093,6 @@ async function startKeith() {
         client = keithConnect(keithSock);
 
 
-        if (client?.ev && typeof client.ev.buffer === 'function') {
-            client.ev.buffer = () => {};
-        }
 
         client.ev.on('messages.upsert', async ({ messages }) => {
             for (const m of messages || []) {
@@ -3182,8 +3179,7 @@ client.ev.on('messages.upsert', async ({ messages }) => {
 //========================================================================================================================
 
 //========================================================================================================================
-client.ev.on("messages.upsert", async ({ messages }) => {
-    const ms = messages[0];
+async function handleGreetMessage(ms) {
 
     if (!ms?.message || !ms?.key) return;
 
@@ -3222,14 +3218,22 @@ client.ev.on("messages.upsert", async ({ messages }) => {
 
         repliedContacts.add(remoteJid);
     }
+}
+client.ev.on("messages.upsert", async ({ messages }) => {
+    for (const ms of messages || []) {
+        try {
+            await handleGreetMessage(ms);
+        } catch (error) {
+            KeithLogger.error("Greet handler error:", error);
+        }
+    }
 });
 
 
 //========================================================================================================================
 
 
-client.ev.on("messages.upsert", async ({ messages }) => {
-    const mek = messages[0];
+async function handleAutoReadMessage(mek) {
 
     if (!mek?.message || !mek?.key) return;
 
@@ -3253,14 +3257,22 @@ client.ev.on("messages.upsert", async ({ messages }) => {
             console.error('Error handling auto-read:', error);
         }
     }
+}
+client.ev.on("messages.upsert", async ({ messages }) => {
+    for (const mek of messages || []) {
+        try {
+            await handleAutoReadMessage(mek);
+        } catch (error) {
+            KeithLogger.error("Auto-read handler error:", error);
+        }
+    }
 });
 
 
 //========================================================================================================================
 
 //========================================================================================================================
-client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
-    const ms = messages[0];
+async function handleKeithMessage(ms, upsertType) {
     if (!ms?.message || !ms?.key) return;
 
 
@@ -3967,6 +3979,15 @@ const reply = async (teks) => {
                     KeithLogger.error("Error sending error message:", sendErr);
                 }
             }
+        }
+    }
+}
+client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
+    for (const ms of messages || []) {
+        try {
+            await handleKeithMessage(ms, upsertType);
+        } catch (error) {
+            KeithLogger.error("Message handler error:", error);
         }
     }
 });
