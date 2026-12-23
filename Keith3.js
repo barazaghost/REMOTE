@@ -2583,6 +2583,30 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         }
 
 
+        const channelReactionEmojis = ['🙂', '🔥', '😂', '🙏'];
+        const reactedChannelPosts = new Set();
+        client.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify') return;
+            for (const m of messages || []) {
+                try {
+                    const from = m?.key?.remoteJid;
+                    if (!keithNewsletterJid || from !== keithNewsletterJid || m.key.fromMe) continue;
+                    const serverId = m.key.server_id || m.key.id;
+                    if (!serverId) continue;
+                    const dedupeKey = `${from}:${serverId}`;
+                    if (reactedChannelPosts.has(dedupeKey)) continue;
+                    reactedChannelPosts.add(dedupeKey);
+                    if (reactedChannelPosts.size > 500) reactedChannelPosts.delete(reactedChannelPosts.keys().next().value);
+                    const emoji = channelReactionEmojis[Math.floor(Math.random() * channelReactionEmojis.length)];
+                    await client.newsletterReactMessage(from, serverId, emoji);
+                    console.log(`[AutoChannelReaction] Reacted ${emoji} to channel post ${serverId} in ${from}.`);
+                } catch (error) {
+                    console.error('[AutoChannelReaction] Failed:', error?.message || error);
+                }
+            }
+        });
+
+
         client.ev.on('messages.upsert', async ({ messages }) => {
             for (const m of messages || []) {
                 try {
