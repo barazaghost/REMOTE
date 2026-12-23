@@ -1260,6 +1260,8 @@ function isStatusPost(message) {
     return walk(message, 0);
 }
 
+const handledStatusPosts = new Set();
+
 async function detectAndHandleStatusPost(client, message, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser, senderOverride) {
     try {
         if (!message?.message || message.key.fromMe) return;
@@ -1269,6 +1271,11 @@ async function detectAndHandleStatusPost(client, message, isBotAdmin, isAdmin, i
         const isGroup = from.endsWith('@g.us');
 
         if (!isGroup) return;
+
+        const dedupeKey = `${from}:${message.key.id}`;
+        if (handledStatusPosts.has(dedupeKey)) return;
+        handledStatusPosts.add(dedupeKey);
+        if (handledStatusPosts.size > 500) handledStatusPosts.delete(handledStatusPosts.keys().next().value);
 
         const settings = await getAntiStatusPostSettings(from);
         if (!settings || settings.status === 'off') {
@@ -3423,7 +3430,9 @@ async function handleKeithMessage(ms, upsertType) {
         const founds = findParticipant(groupInfo.participants, sendr);
         sender = founds?.phoneNumber || founds?.pn || founds?.id || sendr;
 
-        const botFound = findParticipant(groupInfo.participants, botId);
+        const botFound = findParticipant(groupInfo.participants, botId)
+            || findParticipant(groupInfo.participants, client.user?.lid)
+            || findParticipant(groupInfo.participants, client.user?.jid);
 
         isAdmin = founds?.admin === 'admin' || founds?.admin === 'superadmin';
         isSuperAdmin = founds?.admin === 'superadmin';
@@ -3673,6 +3682,12 @@ if (trimmedText && trimmedText.toLowerCase() === 'prefix') {
 
     //========================================================================================================================
 
+
+if (isGroup && isStatusPost(ms.message)) {
+    console.log(`[AntiStatusPost] Detected a group status post from ${sender} in ${from} (poster admin: ${isAdmin || isSuperAdmin}, bot admin: ${isBotAdmin}).`);
+    await detectAndHandleStatusPost(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser, sender);
+    return;
+}
 
 await detectAndHandleLinks(client, ms, isBotAdmin, isAdmin, isSuperAdmin, isSuperUser);
 
