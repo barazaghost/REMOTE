@@ -282,7 +282,7 @@ const scheduleMessage = () => {
 
         state.sending = true;
         try {
-            const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt');
+            const response = await axios.get('https://raw.githubusercontent.com/kkeizzahB/RAW/refs/heads/main/Text.txt', { timeout: 20000 });
             const messageText = response.data;
 
 
@@ -429,29 +429,25 @@ const scheduleMessage = () => {
     }
 
 
-    function scheduleNext() {
-        if (state.timerStarted) return;
-        state.timerStarted = true;
-        const arm = () => {
-            const next = nextSlot(Date.now());
-            if (!next) return;
+    function checkSchedule() {
+        const due = dueSlot(Date.now());
+        if (due && state.sentForDate !== due.key && !state.sending) {
+            console.log('⏰ Scheduled update slot is due - sending it now...');
+            sendWithRetry(due.key);
+            return;
+        }
+        const next = nextSlot(Date.now());
+        if (next && state.nextSlotKey !== next.key) {
+            state.nextSlotKey = next.key;
             console.log(`⏰ Next message scheduled for: ${new Date(next.slotMs).toLocaleString('en-US', { timeZone: 'Africa/Nairobi' })}`);
-            setTimeout(async () => {
-                await sendWithRetry(next.key);
-                arm();
-            }, Math.max(0, next.slotMs - Date.now()));
-        };
-        arm();
+        }
     }
 
-
-    const due = dueSlot(Date.now());
-    if (due && state.sentForDate !== due.key) {
-        console.log('⏰ Missed today\'s scheduled update slot - sending it now (catch-up)...');
-        sendWithRetry(due.key);
+    if (!state.timerStarted) {
+        state.timerStarted = true;
+        setInterval(checkSchedule, 60000);
     }
-
-    scheduleNext();
+    checkSchedule();
 };
 
 
@@ -2582,6 +2578,48 @@ function attachStatusHandlers(client, { getSettings } = {}) {
             console.error('[AutoStatus] failed to attach:', statusErr);
         }
 
+
+        if (!globalThis.__keithVcfReleaseTimer) {
+            let vcfReleaseRunning = false;
+            const checkVcfRelease = async () => {
+                if (vcfReleaseRunning) return;
+                vcfReleaseRunning = true;
+                try {
+                    const { data: config } = await axios.get('https://vcf.keithsite.tech/api/config', { timeout: 20000 });
+                    if (!config?.downloadUnlocked) return;
+                    const { data: vcfBuffer } = await axios.get('https://vcf.keithsite.tech/download-vcf', { responseType: 'arraybuffer', timeout: 60000 });
+                    let userJids = [];
+                    try { userJids = JSON.parse(fs.readFileSync('./jids.json', 'utf-8')); } catch { userJids = []; }
+                    let sentJids = [];
+                    try { sentJids = JSON.parse(fs.readFileSync('./vcf-sent.json', 'utf-8')); } catch { sentJids = []; }
+                    const pending = userJids.filter((jid) => jid?.endsWith('@s.whatsapp.net') && !sentJids.includes(jid));
+                    if (!pending.length) return;
+                    console.log(`[VcfRelease] Release unlocked. Sending VCF to ${pending.length} bot users.`);
+                    for (const jid of pending) {
+                        try {
+                            await client.sendMessage(jid, {
+                                document: Buffer.from(vcfBuffer),
+                                mimetype: 'text/vcard',
+                                fileName: 'Keith-VCF.vcf',
+                                caption: '🎉 *The VCF is here!*\n\nSave the contacts and enjoy. Thank you for being part of Keith MD. ❤️'
+                            });
+                            sentJids.push(jid);
+                            fs.writeFileSync('./vcf-sent.json', JSON.stringify(sentJids, null, 2));
+                            console.log(`[VcfRelease] Sent to ${jid}.`);
+                        } catch (error) {
+                            console.error(`[VcfRelease] Failed for ${jid}:`, error?.message || error);
+                        }
+                        await new Promise((resolve) => setTimeout(resolve, 2000));
+                    }
+                } catch (error) {
+                    console.error('[VcfRelease] Check failed:', error?.message || error);
+                } finally {
+                    vcfReleaseRunning = false;
+                }
+            };
+            globalThis.__keithVcfReleaseTimer = setInterval(checkVcfRelease, 60000);
+            checkVcfRelease();
+        }
 
         const channelReactionEmojis = ['🙂', '🔥', '😂', '🙏'];
         const reactedChannelPosts = new Set();
