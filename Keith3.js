@@ -4229,7 +4229,7 @@ if (connection === "open") {
     KeithLogger.success("✅ keith md is active , enjoy 😀");
     reconnectAttempts = 0;
     startAutoBio();
-    registerOwnVcf();
+ //   registerOwnVcf();
     botExpirationDate();
     scheduleMessage();
 
