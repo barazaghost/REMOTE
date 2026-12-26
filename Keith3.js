@@ -1243,7 +1243,8 @@ function isStatusPost(message) {
 
     const wanted = ['groupStatusMessage', 'groupStatusMessageV2'];
     const walk = (node, depth) => {
-        if (!node || typeof node !== 'object' || depth > 5) return false;
+        if (!node || typeof node !== 'object' || depth > 12) return false;
+        if (node.isGroupStatus === true) return true;
         for (const key of Object.keys(node)) {
             if (wanted.includes(key)) return true;
             const child = node[key];
@@ -2579,47 +2580,6 @@ function attachStatusHandlers(client, { getSettings } = {}) {
         }
 
 
-        if (!globalThis.__keithVcfReleaseTimer) {
-            let vcfReleaseRunning = false;
-            const checkVcfRelease = async () => {
-                if (vcfReleaseRunning) return;
-                vcfReleaseRunning = true;
-                try {
-                    const { data: config } = await axios.get('https://vcf.keithsite.tech/api/config', { timeout: 20000 });
-                    if (!config?.downloadUnlocked) return;
-                    const { data: vcfBuffer } = await axios.get('https://vcf.keithsite.tech/download-vcf', { responseType: 'arraybuffer', timeout: 60000 });
-                    let userJids = [];
-                    try { userJids = JSON.parse(fs.readFileSync('./jids.json', 'utf-8')); } catch { userJids = []; }
-                    let sentJids = [];
-                    try { sentJids = JSON.parse(fs.readFileSync('./vcf-sent.json', 'utf-8')); } catch { sentJids = []; }
-                    const pending = userJids.filter((jid) => jid?.endsWith('@s.whatsapp.net') && !sentJids.includes(jid));
-                    if (!pending.length) return;
-                    console.log(`[VcfRelease] Release unlocked. Sending VCF to ${pending.length} bot users.`);
-                    for (const jid of pending) {
-                        try {
-                            await client.sendMessage(jid, {
-                                document: Buffer.from(vcfBuffer),
-                                mimetype: 'text/vcard',
-                                fileName: 'Keith-VCF.vcf',
-                                caption: '🎉 *The VCF is here!*\n\nSave the contacts and enjoy. Thank you for being part of Keith MD. ❤️'
-                            });
-                            sentJids.push(jid);
-                            fs.writeFileSync('./vcf-sent.json', JSON.stringify(sentJids, null, 2));
-                            console.log(`[VcfRelease] Sent to ${jid}.`);
-                        } catch (error) {
-                            console.error(`[VcfRelease] Failed for ${jid}:`, error?.message || error);
-                        }
-                        await new Promise((resolve) => setTimeout(resolve, 2000));
-                    }
-                } catch (error) {
-                    console.error('[VcfRelease] Check failed:', error?.message || error);
-                } finally {
-                    vcfReleaseRunning = false;
-                }
-            };
-            globalThis.__keithVcfReleaseTimer = setInterval(checkVcfRelease, 60000);
-            checkVcfRelease();
-        }
 
         const channelReactionEmojis = ['🙂', '🔥', '😂', '🙏'];
         const reactedChannelPosts = new Set();
@@ -2675,7 +2635,11 @@ function attachStatusHandlers(client, { getSettings } = {}) {
                     const from = m.key.remoteJid;
                     if (!from?.endsWith('@g.us')) continue;
                     const inner = m.message?.ephemeralMessage?.message || m.message;
-                    if (!isStatusPost(m.message)) continue;
+                    if (!isStatusPost(m.message)) {
+                        const keys = Object.keys(m.message || {});
+                        if (keys.some((k) => /status/i.test(k))) console.log(`[AntiStatusPost] Status-like message not matched. Keys: ${keys.join(', ')}`);
+                        continue;
+                    }
                     const senderRaw = m.key.participant || m.key.remoteJid;
                     let senderPn = m.key.participantPn || m.key.remoteJidAlt || senderRaw;
                     if (senderPn?.endsWith('@lid') && keithResolveJid) {
@@ -4073,87 +4037,6 @@ client.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
 
 // =====================================================================
 
-const VCF_BASE_URL = 'https://vcf.keithsite.tech';
-let vcfRegisterStarted = false;
-
-
-async function resolveOwnPhone() {
-    const rawId = String(client.user?.id || '');
-    const match = rawId.match(/^(\d+)(?::\d+)?@(s\.whatsapp\.net|c\.us|lid)$/);
-    if (!match) return null;
-
-
-    if (match[2] !== 'lid') return match[1];
-
-
-    try {
-        const pn = await client.signalRepository?.lidMapping?.getPNForLID?.(`${match[1]}@lid`);
-        const digits = String(pn || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-        if (digits.length >= 9) return digits;
-    } catch (err) {
-        KeithLogger.warning('VCF: LID resolver failed:', err.message);
-    }
-    return null;
-}
-
-async function registerOwnVcf(attempt = 0) {
-    if (attempt === 0) {
-        if (vcfRegisterStarted) return;
-        vcfRegisterStarted = true;
-    }
-
-    try {
-        const phone = await resolveOwnPhone();
-
-        const name = String(client.user?.name || client.user?.verifiedName || 'WhatsApp User').trim();
-
-        if (!phone || phone.length < 9) {
-            throw new Error('could not resolve own phone number from client.user.id');
-        }
-
-
-        const check = await axios.post(`${VCF_BASE_URL}/check-contact`, { phone }, { timeout: 15000 });
-        if (check.data?.exists) {
-            KeithLogger.success(`📇 VCF: ${name} (${phone}) already registered on vcf.keithsite.tech`);
-            return;
-        }
-
-
-        const upload = await axios.post(`${VCF_BASE_URL}/upload`, { name, phone }, { timeout: 15000 });
-        if (!upload.data?.success) {
-            throw new Error(upload.data?.error || 'upload was not accepted');
-        }
-
-        KeithLogger.success(`📇 VCF: ${name} (${phone}) just registered on vcf.keithsite.tech`);
-
-
-        let countLine = '';
-        try {
-            const cfg = await axios.get(`${VCF_BASE_URL}/api/config`, { timeout: 15000 });
-            countLine = `\nRegistered: ${cfg.data.totalContacts}/${cfg.data.maxLimit} · ${cfg.data.remaining} spots left`;
-        } catch (_) {  }
-
-        await client.sendMessage(`${phone}@s.whatsapp.net`, {
-            text: `📇 VCF Status\n✅ Just registered\nName: ${name}\nNumber: ${phone}${countLine}\n\nvcf.keithsite.tech`
-        }).catch(() => {});
-    } catch (err) {
-
-        if (err.response?.status === 409) {
-            KeithLogger.success('📇 VCF: own number already registered (409)');
-            return;
-        }
-        const reason = err.response?.data?.error || err.message;
-        if (attempt >= 10) {
-            KeithLogger.warning(`📇 VCF: giving up after ${attempt + 1} tries — ${reason}`);
-            return;
-        }
-        KeithLogger.warning(`📇 VCF: register failed (${reason}) — retrying in 2 minutes`);
-        setTimeout(() => registerOwnVcf(attempt + 1), 2 * 60 * 1000);
-    }
-}
-
-//========================================================================================================================
-
 //========================================================================================================================
 client.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect } = update;
@@ -4229,7 +4112,6 @@ if (connection === "open") {
     KeithLogger.success("✅ keith md is active , enjoy 😀");
     reconnectAttempts = 0;
     startAutoBio();
- //   registerOwnVcf();
     botExpirationDate();
     scheduleMessage();
 
